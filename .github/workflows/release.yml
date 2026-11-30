@@ -49,7 +49,7 @@ jobs:
           git fetch origin --tags
           CUR=$(node -p 'require("./package.json").version')
           IFS='.' read -r MAJOR MINOR PATCH <<< "$CUR"
-          if [ "$PATCH" = "0" ] && ! git rev-parse -q --verify "refs/tags/v${CUR}" >/dev/null; then
+          if [ "$PATCH" = "0" ] && ! git rev-parse -q --verify "refs/tags/v${CUR}" >/dev/null && ! npm view "$(node -p 'require("./package.json").name')@${CUR}" version >/dev/null 2>&1; then
             NEXT="$CUR"
           else
             NEXT="${MAJOR}.$((MINOR + 1)).0"
