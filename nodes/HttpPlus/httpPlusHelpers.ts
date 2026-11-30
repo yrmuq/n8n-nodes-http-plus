@@ -1,12 +1,13 @@
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { URL } from 'node:url';
+import { CREDENTIAL_BLANKING_VALUE } from 'n8n-workflow';
 
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const DEFAULT_ERROR_BODY_MAX_CHARS = 4000;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MASKED_LEAF_VALUE = '***';
 const PLACEHOLDER_RE = /\{\{secret(?::([A-Za-z0-9._:-]+))?\}\}/g;
-const ENV_KEY_RE = /^[A-Za-z0-9._:-]+$/;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 
 export type SecretDeliveryMode =
@@ -36,93 +37,67 @@ export interface HttpResponseResult {
 	finalUrl: string;
 }
 
-function unwrapMatchingQuotes(value: string): string {
-	if (
-		value.length >= 2 &&
-		((value.startsWith('"') && value.endsWith('"')) ||
-			(value.startsWith("'") && value.endsWith("'")))
-	) {
-		return value.slice(1, -1);
-	}
-	return value;
-}
-
 function assertValidSecretKey(key: string): string {
 	const trimmed = key.trim();
 	if (!trimmed) {
-		throw new Error('Secret key name must not be empty.');
+		throw new Error('Secret alias key must not be empty.');
 	}
 	if (FORBIDDEN_KEYS.has(trimmed)) {
-		throw new Error(`Secret key name "${trimmed}" is reserved and cannot be used.`);
+		throw new Error(`Secret alias key "${trimmed}" is reserved and cannot be used.`);
 	}
 	return trimmed;
 }
 
+function isMaskedSentinel(value: string): boolean {
+	return value === MASKED_LEAF_VALUE || value === CREDENTIAL_BLANKING_VALUE;
+}
+
 /**
- * Parses a masked credential string containing either a JSON object (`{"key":"value"}`)
- * or `KEY=VALUE` entries separated by newlines or `;` into a safe key-value map.
+ * Parses a credential value containing a flat JSON object (`{"alias":"token"}`)
+ * either as a JSON string or a pre-parsed plain object. Rejects empty aliases,
+ * nested objects/arrays, empty values, and unresolved mask sentinels (`***`).
  * Never includes secret values in thrown error messages.
  */
 export function parseSecretsMap(rawValue: unknown): Record<string, string> {
-	if (typeof rawValue !== 'string' || rawValue.trim().length === 0) {
-		throw new Error('HTTP+ Secrets "Secrets" must not be empty.');
-	}
-
-	const trimmed = rawValue.trim();
-	const result: Record<string, string> = {};
-
-	if (trimmed.startsWith('{')) {
-		let parsed: unknown;
+	let parsed: unknown;
+	if (typeof rawValue === 'string') {
+		const trimmed = rawValue.trim();
+		if (trimmed.length === 0) {
+			throw new Error('HTTP+ Secrets "Secrets" must not be empty.');
+		}
 		try {
 			parsed = JSON.parse(trimmed);
 		} catch {
-			throw new Error('HTTP+ Secrets JSON is invalid. Expected {"key":"value"} object.');
+			throw new Error('HTTP+ Secrets must be a valid JSON object ({"alias": "token"}).');
 		}
-		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-			throw new Error('HTTP+ Secrets JSON must be a plain {"key":"value"} object.');
-		}
-		const entries = Object.entries(parsed as Record<string, unknown>);
-		if (entries.length === 0) {
-			throw new Error('HTTP+ Secrets JSON object must contain at least one secret.');
-		}
-		for (const [rawKey, rawVal] of entries) {
-			const key = assertValidSecretKey(rawKey);
-			if (typeof rawVal !== 'string' || rawVal.length === 0) {
-				throw new Error(`Secret value for key "${key}" must be a non-empty string.`);
-			}
-			result[key] = rawVal;
-		}
-		return result;
+	} else {
+		parsed = rawValue;
 	}
 
-	const lines = rawValue.split(/\r?\n/);
-	const tokens =
-		lines.length === 1 && lines[0].includes(';') ? lines[0].split(';') : lines;
+	if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+		throw new Error('HTTP+ Secrets must be a JSON object mapping aliases to tokens.');
+	}
 
-	for (const rawEntry of tokens) {
-		const entry = rawEntry.trim();
-		if (!entry || entry.startsWith('#')) {
-			continue;
+	const entries = Object.entries(parsed as Record<string, unknown>);
+	if (entries.length === 0) {
+		throw new Error('HTTP+ Secrets JSON object must contain at least one alias.');
+	}
+
+	const result: Record<string, string> = {};
+	for (const [rawKey, rawVal] of entries) {
+		const key = assertValidSecretKey(rawKey);
+		if (Object.hasOwn(result, key)) {
+			throw new Error(`Duplicate secret alias "${key}" in HTTP+ Secrets.`);
 		}
-		const eqIdx = entry.indexOf('=');
-		if (eqIdx <= 0) {
+		if (typeof rawVal !== 'string' || rawVal.trim().length === 0) {
+			throw new Error(`Secret value for alias "${key}" must be a non-empty string.`);
+		}
+		if (isMaskedSentinel(rawVal.trim())) {
 			throw new Error(
-				'HTTP+ Secrets entries must use JSON ({"key":"value"}) or KEY=VALUE format.',
+				`Secret value for alias "${key}" is an unresolved mask ("***"). Re-save the token in HTTP+ Secrets.`,
 			);
 		}
-		const key = assertValidSecretKey(entry.slice(0, eqIdx));
-		if (!ENV_KEY_RE.test(key)) {
-			throw new Error(`Invalid secret key "${key}". Use letters, numbers, ".", "_", ":", or "-".`);
-		}
-		const value = unwrapMatchingQuotes(entry.slice(eqIdx + 1).trim());
-		if (value.length === 0) {
-			throw new Error(`Secret value for key "${key}" must not be empty.`);
-		}
-		result[key] = value;
-	}
-
-	if (Object.keys(result).length === 0) {
-		throw new Error('HTTP+ Secrets must contain at least one key=value secret entry.');
+		result[key] = rawVal;
 	}
 
 	return result;
@@ -142,7 +117,13 @@ export function resolveSecretValue(
 	if (FORBIDDEN_KEYS.has(key) || !Object.hasOwn(secretsMap, key)) {
 		throw new Error(`Secret key "${key}" was not found in HTTP+ Secrets.`);
 	}
-	return secretsMap[key];
+	const val = secretsMap[key];
+	if (isMaskedSentinel(val.trim())) {
+		throw new Error(
+			`Secret value for alias "${key}" is an unresolved mask ("***"). Re-save the token in HTTP+ Secrets.`,
+		);
+	}
+	return val;
 }
 
 /**
