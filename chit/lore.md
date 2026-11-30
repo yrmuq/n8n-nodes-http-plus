@@ -12,5 +12,6 @@
 ## External Compatibility Constraints
 
 - Target `n8n-workflow` `>= 1.0.0` on Node.js `>= 22`, using Node built-in `node:http` / `node:https` with zero runtime npm dependencies.
-- `httpPlusSecrets` credential uses `displayOptions.hide: { secretMode: ['none'] }` (simple top-level property) so `NodeHelpers.getNodeParameters` and `getActiveCredentialTypes` behave consistently in the n8n UI.
+- Keep `httpPlusSecrets.secrets` as `type: 'json'` with `typeOptions: { redactJsonLeaves: true }` and store strictly a flat JSON object (`{"alias":"token"}`), rejecting empty aliases/tokens, nested objects, and unresolved `***` / `CREDENTIAL_BLANKING_VALUE` sentinels before any HTTP request is made.
+- Keep `httpPlusSecrets` credential using `displayOptions.hide: { secretMode: ['none'] }` (simple top-level property) so `NodeHelpers.getNodeParameters` and `getActiveCredentialTypes` behave consistently in the n8n UI.
 - npm Trusted Publishing (OIDC) in GitHub Actions requires `npm >= 11.5.1`, `id-token: write`, no `NODE_AUTH_TOKEN`/`NPM_TOKEN`, and matching `package.json` `repository.url`.

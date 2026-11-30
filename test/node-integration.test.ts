@@ -7,7 +7,7 @@ import * as https from 'node:https';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { IBinaryData, IExecuteFunctions, INode, INodeExecutionData, INodeParameters } from 'n8n-workflow';
-import { NodeHelpers, NodeOperationError } from 'n8n-workflow';
+import { CREDENTIAL_BLANKING_VALUE, NodeHelpers, NodeOperationError } from 'n8n-workflow';
 import { HttpPlusSecrets } from '../credentials/HttpPlusSecrets.credentials';
 import { HttpPlus } from '../nodes/HttpPlus/HttpPlus.node';
 
@@ -240,6 +240,9 @@ describe('HttpPlus node integration', () => {
 		assert.equal(node.description.name, 'httpPlus');
 		assert.equal(cred.displayName, 'HTTP+ Secrets');
 		assert.equal(cred.name, 'httpPlusSecrets');
+		assert.equal(cred.properties[0]?.name, 'secrets');
+		assert.equal(cred.properties[0]?.type, 'json');
+		assert.deepEqual(cred.properties[0]?.typeOptions, { redactJsonLeaves: true });
 
 		const creds = node.description.credentials ?? [];
 		assert.equal(creds.length, 1);
@@ -328,11 +331,16 @@ describe('HttpPlus node integration', () => {
 		);
 	});
 
-	it('supports header, query, basic, placeholder, and none secret modes cleanly', async () => {
+	it('supports header, query, basic, placeholder, and none secret modes cleanly with JSON secrets', async () => {
 		const node = new HttpPlus();
 		const creds = {
 			httpPlusSecrets: {
-				secrets: 'api=HeaderSecret#9\nq=QuerySecret#9\ndav=admin:DavPass#9\ninline=InlineSecret#9',
+				secrets: JSON.stringify({
+					api: 'HeaderSecret#9',
+					q: 'QuerySecret#9',
+					dav: 'admin:DavPass#9',
+					inline: 'InlineSecret#9',
+				}),
 			},
 		};
 
@@ -426,7 +434,7 @@ describe('HttpPlus node integration', () => {
 	it('strips Authorization on cross-origin redirect and supports Ignore SSL Issues, Timeout, and Binary download', async () => {
 		const node = new HttpPlus();
 		const secret = 'RedirectSecret#44';
-		const creds = { httpPlusSecrets: { secrets: `bot=${secret}` } };
+		const creds = { httpPlusSecrets: { secrets: JSON.stringify({ bot: secret }) } };
 
 		// 1. Cross-origin redirect strips Authorization header
 		await node.execute.call(
@@ -547,6 +555,124 @@ describe('HttpPlus node integration', () => {
 		assert.deepEqual(
 			Buffer.from(binOut[0][0].binary!.payload.data, 'base64'),
 			Buffer.from([0x01, 0x02, 0x03, 0x04]),
+		);
+	});
+
+	it('supports single-alias update, key reordering, add/remove alias, and stops unresolved *** masks before sending requests', async () => {
+		const node = new HttpPlus();
+		const capturedBeforeMask = captured.length;
+
+		// 1. Unresolved '***' or CREDENTIAL_BLANKING_VALUE stops before any HTTP call
+		for (const maskedSecrets of [
+			JSON.stringify({ alerts: 'FakeTokAlerts1', films: '***', backups: 'FakeTokBackups1' }),
+			JSON.stringify({ alerts: 'FakeTokAlerts1', films: CREDENTIAL_BLANKING_VALUE }),
+		]) {
+			await assert.rejects(
+				() =>
+					node.execute.call(
+						createMockExecuteContext({
+							parameters: {
+								method: 'POST',
+								url: `${httpUrl}/echo`,
+								secretMode: 'bearer',
+								secretKey: '={{$json.bot_alias}}',
+								options: {},
+							},
+							credentials: {
+								httpPlusSecrets: { secrets: maskedSecrets },
+							},
+							inputItems: [{ json: { bot_alias: 'alerts' } }],
+						}),
+					),
+				(err: unknown) => {
+					assert.ok(err instanceof NodeOperationError);
+					assert.match(err.message, /unresolved mask/i);
+					assert.ok(!err.message.includes('FakeTokAlerts1'));
+					assert.ok(!err.message.includes('FakeTokBackups1'));
+					return true;
+				},
+			);
+		}
+		assert.equal(captured.length, capturedBeforeMask, 'Must not send HTTP request when any leaf is masked');
+
+		// 2. Replace films token + reorder keys -> films uses new token, others preserve original tokens
+		const updatedCreds = {
+			httpPlusSecrets: {
+				secrets: {
+					backups: 'FakeTokBackups1',
+					films: 'FakeTokFilms2',
+					alerts: 'FakeTokAlerts1',
+				},
+			},
+		};
+		const multiOut = await node.execute.call(
+			createMockExecuteContext({
+				parameters: {
+					method: 'POST',
+					url: `${httpUrl}/echo`,
+					secretMode: 'bearer',
+					secretKey: '={{$json.bot_alias}}',
+					options: {},
+				},
+				credentials: updatedCreds,
+				inputItems: [
+					{ json: { bot_alias: 'alerts' } },
+					{ json: { bot_alias: 'films' } },
+					{ json: { bot_alias: 'backups' } },
+				],
+			}),
+		);
+		assert.equal(multiOut[0].length, 3);
+		assert.equal(captured.at(-3)!.headers.authorization, 'Bearer FakeTokAlerts1');
+		assert.equal(captured.at(-2)!.headers.authorization, 'Bearer FakeTokFilms2');
+		assert.equal(captured.at(-1)!.headers.authorization, 'Bearer FakeTokBackups1');
+
+		// 3. Add alias 'ci' and remove 'backups' -> 'ci' succeeds, 'backups' fails without leaking secrets
+		const editedCreds = {
+			httpPlusSecrets: {
+				secrets: JSON.stringify({
+					films: 'FakeTokFilms2',
+					alerts: 'FakeTokAlerts1',
+					ci: 'FakeTokCi3',
+				}),
+			},
+		};
+		await node.execute.call(
+			createMockExecuteContext({
+				parameters: {
+					method: 'POST',
+					url: `${httpUrl}/echo`,
+					secretMode: 'bearer',
+					secretKey: '={{$json.bot_alias}}',
+					options: {},
+				},
+				credentials: editedCreds,
+				inputItems: [{ json: { bot_alias: 'ci' } }],
+			}),
+		);
+		assert.equal(captured.at(-1)!.headers.authorization, 'Bearer FakeTokCi3');
+
+		await assert.rejects(
+			() =>
+				node.execute.call(
+					createMockExecuteContext({
+						parameters: {
+							method: 'POST',
+							url: `${httpUrl}/echo`,
+							secretMode: 'bearer',
+							secretKey: '={{$json.bot_alias}}',
+							options: {},
+						},
+						credentials: editedCreds,
+						inputItems: [{ json: { bot_alias: 'backups' } }],
+					}),
+				),
+			(err: unknown) => {
+				assert.ok(err instanceof NodeOperationError);
+				assert.match(err.message, /Secret key "backups" was not found/i);
+				assert.ok(!err.message.includes('FakeTok'));
+				return true;
+			},
 		);
 	});
 });

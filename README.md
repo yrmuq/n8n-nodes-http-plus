@@ -6,18 +6,24 @@ Designed for workflows where multiple upstream branches (for example, multiple `
 
 ## Package Structure
 
-- [credentials/HttpPlusSecrets.credentials.ts](./credentials/HttpPlusSecrets.credentials.ts) — **HTTP+ Secrets** (`httpPlusSecrets`) credential storing a masked dictionary (`JSON` or `KEY=VALUE` entries).
+- [credentials/HttpPlusSecrets.credentials.ts](./credentials/HttpPlusSecrets.credentials.ts) — **HTTP+ Secrets** (`httpPlusSecrets`) credential storing a JSON object (`{"alias": "token"}`) with n8n's `redactJsonLeaves: true` leaf masking.
 - [nodes/HttpPlus/HttpPlus.node.ts](./nodes/HttpPlus/HttpPlus.node.ts) — **HTTP+** (`httpPlus`) node implementation.
-- [nodes/HttpPlus/httpPlusHelpers.ts](./nodes/HttpPlus/httpPlusHelpers.ts) — secret map parser, placeholder substitution, recursive redaction (`[REDACTED]`), URL/timeout validation, and native Node HTTP/HTTPS runner.
+- [nodes/HttpPlus/httpPlusHelpers.ts](./nodes/HttpPlus/httpPlusHelpers.ts) — strict JSON secret map parser, unresolved-mask guard, placeholder substitution, recursive redaction (`[REDACTED]`), URL/timeout validation, and native Node HTTP/HTTPS runner.
 
 ## How It Works
 
-1. Create one **HTTP+ Secrets** credential and store your named tokens in the masked **Secrets** field using either format:
-   - JSON object: `{"alerts":"token_one","backups":"token_two"}`
-   - `KEY=VALUE` pairs (newline- or `;`-separated): `alerts=token_one;backups=token_two`
-2. In your upstream `Set` nodes, pass only the plain key alias (e.g. `bot: "alerts"`), never the token itself.
-3. In **HTTP+**, choose **Secret Mode** (`Bearer Token`, `Custom Header`, `Query Parameter`, `Basic Auth`, `Placeholder Only`, or `None`) and set **Secret Key** to an expression such as `={{ $json.bot }}`.
-4. At runtime inside `execute()`, **HTTP+** reads the encrypted dictionary, resolves the matching token in memory, injects it into the outgoing request, and scrubs all stored secret values (including `base64`, `encodeURIComponent`, and `user:pass` password suffixes) from response bodies, response headers, and error messages.
+1. Create one **HTTP+ Secrets** credential and enter a JSON object mapping each alias to its token:
+   ```json
+   {
+     "alerts": "token-1",
+     "films": "token-2",
+     "backups": "token-3"
+   }
+   ```
+   When you reopen the credential in n8n, alias keys remain visible while saved token values are masked as `***`, allowing you to rotate a single token by alias without re-entering the other tokens. *(Note: values starting with `={{` are treated by n8n as expressions rather than masked leaves.)*
+2. In your upstream `Set` nodes, pass only the plain alias (e.g. `bot_alias: "films"`), never the token itself.
+3. In **HTTP+**, choose **Secret Mode** (`Bearer Token`, `Custom Header`, `Query Parameter`, `Basic Auth`, `Placeholder Only`, or `None`) and set **Secret Key** to an expression such as `={{ $json.bot_alias }}`.
+4. At runtime inside `execute()`, **HTTP+** reads the decrypted JSON map, rejects any unresolved `***` mask before sending a request, injects the resolved token in memory, and scrubs all stored secret values (including `base64`, `encodeURIComponent`, and `user:pass` password suffixes) from response bodies, response headers, and error messages.
 
 ## Features
 
