@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { CREDENTIAL_BLANKING_VALUE } from 'n8n-workflow';
 import {
 	buildHttpStatusErrorMessage,
 	expandSecretsForRedaction,
@@ -14,33 +15,49 @@ import {
 } from '../nodes/HttpPlus/httpPlusHelpers';
 
 describe('parseSecretsMap and resolveSecretValue', () => {
-	it('parses JSON secret maps and resolves keys safely', () => {
-		const map = parseSecretsMap('{"alerts":"Token#One","backups":"Token#Two"}');
-		assert.deepEqual(map, { alerts: 'Token#One', backups: 'Token#Two' });
-		assert.equal(resolveSecretValue(map, 'alerts'), 'Token#One');
-		assert.equal(resolveSecretValue(map, ' backups '), 'Token#Two');
-	});
-
-	it('parses KEY=VALUE newline and semicolon-delimited maps with comments and quotes', () => {
-		const newlineMap = parseSecretsMap(
-			'# bot tokens\nalerts = "tok=one"\nbackups=\'tok two\'\ngit:prod=tok_3\n',
-		);
-		assert.deepEqual(newlineMap, {
-			alerts: 'tok=one',
-			backups: 'tok two',
-			'git:prod': 'tok_3',
+	it('parses JSON secret strings and pre-parsed objects and resolves keys safely', () => {
+		const mapFromString = parseSecretsMap('{"alerts":"Token#One","films":"Token#Two","backups":"Token#Three"}');
+		assert.deepEqual(mapFromString, {
+			alerts: 'Token#One',
+			films: 'Token#Two',
+			backups: 'Token#Three',
 		});
+		assert.equal(resolveSecretValue(mapFromString, 'alerts'), 'Token#One');
+		assert.equal(resolveSecretValue(mapFromString, ' films '), 'Token#Two');
 
-		const semicolonMap = parseSecretsMap('botA=secretA; botB=secretB');
-		assert.deepEqual(semicolonMap, { botA: 'secretA', botB: 'secretB' });
+		const mapFromObject = parseSecretsMap({ alerts: 'Token#One', films: 'Token#Two' });
+		assert.deepEqual(mapFromObject, { alerts: 'Token#One', films: 'Token#Two' });
 	});
 
-	it('rejects empty, malformed, prototype-polluting, or missing keys without leaking values', () => {
-		for (const bad of ['', '   ', '{}', '{"a":""}', '{"__proto__":"leak"}', 'no_equals_here', 'a=']) {
-			assert.throws(() => parseSecretsMap(bad));
+	it('rejects non-JSON, empty, nested, masked (*** / blank sentinel), duplicate, or missing keys without leaking values', () => {
+		for (const bad of [
+			'',
+			'   ',
+			'{}',
+			'[]',
+			'"just-a-string"',
+			'alerts=Token#One',
+			'{"a":""}',
+			'{"a":"   "}',
+			'{"a":123}',
+			'{"nested":{"inner":"Token#One"}}',
+			'{"arr":["Token#One"]}',
+			'{"__proto__":"leak"}',
+			'{" a":"x","a ":"y"}',
+			'{"alerts":"Token#One","films":"***"}',
+			JSON.stringify({ alerts: 'Token#One', films: CREDENTIAL_BLANKING_VALUE }),
+		]) {
+			assert.throws(
+				() => parseSecretsMap(bad),
+				(err: unknown) => {
+					assert.ok(err instanceof Error);
+					assert.ok(!err.message.includes('Token#One'));
+					return true;
+				},
+			);
 		}
 
-		const map = parseSecretsMap('alerts=SuperSecretValue!');
+		const map = parseSecretsMap('{"alerts":"SuperSecretValue!"}');
 		assert.throws(
 			() => resolveSecretValue(map, 'missing'),
 			(err: unknown) => {
@@ -52,6 +69,11 @@ describe('parseSecretsMap and resolveSecretValue', () => {
 		);
 		assert.throws(() => resolveSecretValue(map, '__proto__'));
 		assert.throws(() => resolveSecretValue(map, 'constructor'));
+		assert.throws(() => resolveSecretValue({ masked: '***' }, 'masked'), /unresolved mask/i);
+		assert.throws(
+			() => resolveSecretValue({ masked: CREDENTIAL_BLANKING_VALUE }, 'masked'),
+			/unresolved mask/i,
+		);
 	});
 });
 

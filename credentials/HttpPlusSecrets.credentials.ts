@@ -1,8 +1,8 @@
 import type { ICredentialType, INodeProperties } from 'n8n-workflow';
 
 /**
- * Credential storing a masked dictionary of named secrets (`JSON` object or
- * `KEY=VALUE` lines/semicolon pairs) resolved dynamically by key at runtime.
+ * Credential storing a JSON dictionary (`alias -> token`) whose leaf values are
+ * redacted individually by n8n (`redactJsonLeaves: true`).
  */
 export class HttpPlusSecrets implements ICredentialType {
 	name = 'httpPlusSecrets';
@@ -17,15 +17,15 @@ export class HttpPlusSecrets implements ICredentialType {
 		{
 			displayName: 'Secrets',
 			name: 'secrets',
-			type: 'string',
+			type: 'json',
 			typeOptions: {
-				password: true,
+				redactJsonLeaves: true,
 			},
-			default: '',
+			default: '{}',
 			required: true,
-			placeholder: '{"alerts":"token1","backups":"token2"} or alerts=token1;backups=token2',
+			placeholder: '{\n  "alerts": "token-1",\n  "films": "token-2"\n}',
 			description:
-				'Encrypted secret map in JSON ({"key":"value"}) or KEY=VALUE format (separated by newlines or ";"). Keys are selected in HTTP+ without exposing values.',
+				'JSON object mapping aliases to tokens ({"alias": "token"}). Alias keys remain visible while saved token values are masked as ***.',
 		},
 	];
 }
