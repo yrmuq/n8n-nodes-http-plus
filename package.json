@@ -1,0 +1,44 @@
+{
+  "name": "@yrmuq/n8n-nodes-http-plus",
+  "version": "1.0.0",
+  "description": "n8n community node (HTTP+) for executing HTTP requests with dynamic key-mapped encrypted secrets and automatic secret redaction",
+  "keywords": [
+    "n8n-community-node-package"
+  ],
+  "author": "yrmuq",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yrmuq/n8n-nodes-http-plus.git"
+  },
+  "homepage": "https://github.com/yrmuq/n8n-nodes-http-plus#readme",
+  "bugs": {
+    "url": "https://github.com/yrmuq/n8n-nodes-http-plus/issues"
+  },
+  "main": "dist/nodes/HttpPlus/HttpPlus.node.js",
+  "scripts": {
+    "build": "tsc && node -e \"const fs=require('fs'),path=require('path'); for (const [s,d] of [['credentials/httpPlusSecrets.svg','dist/credentials/httpPlusSecrets.svg'],['nodes/HttpPlus/httpPlus.svg','dist/nodes/HttpPlus/httpPlus.svg'],['nodes/HttpPlus/HttpPlus.node.json','dist/nodes/HttpPlus/HttpPlus.node.json']]) { fs.mkdirSync(path.dirname(d),{recursive:true}); fs.copyFileSync(s,d); }\"",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit"
+  },
+  "files": [
+    "dist"
+  ],
+  "n8n": {
+    "n8nNodesApiVersion": 1,
+    "credentials": [
+      "dist/credentials/HttpPlusSecrets.credentials.js"
+    ],
+    "nodes": [
+      "dist/nodes/HttpPlus/HttpPlus.node.js"
+    ]
+  },
+  "peerDependencies": {
+    "n8n-workflow": ">=1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "n8n-workflow": "^2.49.6",
+    "typescript": "^5.7.2"
+  }
+}
