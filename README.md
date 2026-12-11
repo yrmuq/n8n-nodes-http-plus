@@ -11,6 +11,10 @@
 
 HTTP+ is a community node for n8n. It sends HTTP and HTTPS requests using Node.js and selects a stored credential value by alias. Workflows can route requests between accounts without passing tokens through item data.
 
+<p align="center">
+  <img src="assets/screenshot.webp" alt="screenshot" width="59%">
+</p>
+
 ---
 
 ## Features
