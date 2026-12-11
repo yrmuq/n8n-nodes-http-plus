@@ -39,6 +39,6 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "n8n-workflow": "^2.49.6",
-    "typescript": "^5.7.2"
+    "typescript": "^7.0.2"
   }
 }
