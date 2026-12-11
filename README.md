@@ -1,60 +1,59 @@
-# @yrmuq/n8n-nodes-http-plus
+<div align="center">
+  <img src="assets/logo.webp" alt="HTTP+" width="96">
 
-An **n8n** community package providing the **HTTP+** (`httpPlus`) node and **HTTP+ Secrets** (`httpPlusSecrets`) credential type.
+  <h1>HTTP+</h1>
 
-Designed for workflows where multiple upstream branches (for example, multiple `Set` nodes routing different bot/API aliases into a single HTTP request node) need different tokens **without** storing or exposing tokens in node parameters, `$json`, real-time UI execution previews, execution history, or error logs.
+  [![npm](https://img.shields.io/npm/v/@yrmuq/n8n-nodes-http-plus)](https://www.npmjs.com/package/@yrmuq/n8n-nodes-http-plus)
+  [![CI](https://github.com/yrmuq/n8n-nodes-http-plus/actions/workflows/ci.yml/badge.svg)](https://github.com/yrmuq/n8n-nodes-http-plus/actions/workflows/ci.yml)
+</div>
 
-## Package Structure
+---
 
-- [credentials/HttpPlusSecrets.credentials.ts](./credentials/HttpPlusSecrets.credentials.ts) — **HTTP+ Secrets** (`httpPlusSecrets`) credential storing a JSON object (`{"alias": "token"}`) with n8n's `redactJsonLeaves: true` leaf masking.
-- [nodes/HttpPlus/HttpPlus.node.ts](./nodes/HttpPlus/HttpPlus.node.ts) — **HTTP+** (`httpPlus`) node implementation.
-- [nodes/HttpPlus/httpPlusHelpers.ts](./nodes/HttpPlus/httpPlusHelpers.ts) — strict JSON secret map parser, unresolved-mask guard, placeholder substitution, recursive redaction (`[REDACTED]`), URL/timeout validation, and native Node HTTP/HTTPS runner.
+HTTP+ is a community node for n8n. It sends HTTP and HTTPS requests using Node.js and selects a stored credential value by alias. Workflows can route requests between accounts without passing tokens through item data.
 
-## How It Works
-
-1. Create one **HTTP+ Secrets** credential and enter a JSON object mapping each alias to its token:
-   ```json
-   {
-     "alerts": "token-1",
-     "films": "token-2",
-     "backups": "token-3"
-   }
-   ```
-   When you reopen the credential in n8n, alias keys remain visible while saved token values are masked as `***`, allowing you to rotate a single token by alias without re-entering the other tokens. *(Note: values starting with `={{` are treated by n8n as expressions rather than masked leaves.)*
-2. In your upstream `Set` nodes, pass only the plain alias (e.g. `bot_alias: "films"`), never the token itself.
-3. In **HTTP+**, choose **Secret Mode** (`Bearer Token`, `Custom Header`, `Query Parameter`, `Basic Auth`, `Placeholder Only`, or `None`) and set **Secret Key** to an expression such as `={{ $json.bot_alias }}`.
-4. At runtime inside `execute()`, **HTTP+** reads the decrypted JSON map, rejects any unresolved `***` mask before sending a request, injects the resolved token in memory, and scrubs all stored secret values (including `base64`, `encodeURIComponent`, and `user:pass` password suffixes) from response bodies, response headers, and error messages.
+---
 
 ## Features
 
-- **Methods**: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`
-- **Secret Injection Modes**:
-  - `None` (no credential required)
-  - `Bearer Token` (`Authorization: Bearer <secret>`)
-  - `Custom Header` (custom header name)
-  - `Query Parameter` (custom query param name)
-  - `Basic Auth` (optional username or `user:pass` secret)
-  - `Placeholder Only` (`{{secret}}` and `{{secret:key}}` across URL, Query Params, Headers, and Body)
-- **Payloads**: Query Parameters, Custom Headers, JSON (fields or raw JSON), Form Urlencoded, Raw text/body, and Binary Data upload
-- **Options**: `Timeout (Seconds)`, `Ignore SSL Issues` (scoped per-request), `Follow Redirects` (strips `Authorization`/`Cookie` on cross-origin redirects), `Max Redirects`, `Response Format` (`Auto`, `JSON`, `Text`, `Binary File`), `Put Output File in Field`, `Include Response Headers & Status`, `Include Error Body on Error` (disabled by default; redacted when enabled), `Ignore Response Code`
+- Select a credential per item and inject it as a bearer token, custom header, query parameter, basic authentication, or placeholder.
+- Send JSON, forms, raw bodies, or binary data and return JSON, text, or binary responses.
+- Redact configured secrets from responses and surfaced errors. Strip standard authentication headers when following redirects to another origin.
 
-## Installation in n8n
+---
 
-### Option 1: Install via n8n UI (Recommended)
+<details>
+<summary><h2>Configuration</h2></summary>
 
-1. Open **Settings → Community Nodes → Install** in n8n.
-2. Enter:
-   ```text
-   @yrmuq/n8n-nodes-http-plus
-   ```
-3. Acknowledge the notice and click **Install**.
+| Input | Action |
+| --- | --- |
+| `HTTP+ Secrets` | Store a flat JSON object, such as `{"alerts":"token-1","backups":"token-2"}`. n8n masks saved values and lets you rotate individual aliases. |
+| `Secret Mode` | Select `Bearer Token`, `Custom Header`, `Query Parameter`, `Basic Auth`, `Placeholder Only`, or `None`. |
+| `Secret Key` | Supply an alias or an n8n expression such as `={{ $json.bot_alias }}`. |
+| `{{secret}}` and `{{secret:key}}` | Insert a stored value into the request URL, query parameters, headers, or body. |
+| `Options` | Configure timeouts, certificate validation, redirects, response format, headers, and error bodies. Error bodies are disabled by default and redacted when enabled. |
 
-### Option 2: Self-Contained Bundle
+n8n treats credential values beginning with `={{` as expressions. Re-save a value if it still contains an unresolved `***` mask.
 
-Download `n8n-nodes-http-plus.tar.gz` from [GitHub Releases](https://github.com/yrmuq/n8n-nodes-http-plus/releases) and extract it into your mounted `nodes/node_modules` directory, then restart n8n.
+</details>
 
-## Running Tests
+---
 
-```bash
-npm test
-```
+## Installation & Usage
+
+### Release Scheme
+
+Feature releases use `X.Y.0`. Automated dependency and security releases use `X.Y.Z` with `Z > 0` and run weekly when qualifying changes are available. See the [latest stable release](https://github.com/yrmuq/n8n-nodes-http-plus/releases/latest) or [release history](https://github.com/yrmuq/n8n-nodes-http-plus/releases).
+
+### Install from npm
+
+In n8n, open **Settings → Community Nodes → Install**, enter `@yrmuq/n8n-nodes-http-plus`, and select **Install**. Use **Community Nodes** to update an existing npm installation.
+
+### Install the portable archive
+
+Download `n8n-nodes-http-plus.tar.gz` from the [latest stable release](https://github.com/yrmuq/n8n-nodes-http-plus/releases/latest). Verify the archive against the checksums attached to the release, then extract it into your n8n `nodes/node_modules` directory and restart n8n. Repeat with the newer stable archive to update a manual installation.
+
+---
+
+## License & Attribution
+
+This package is distributed under the [MIT License](LICENSE).
