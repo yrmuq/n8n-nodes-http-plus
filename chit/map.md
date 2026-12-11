@@ -5,7 +5,8 @@
 - `nodes/HttpPlus/httpPlusHelpers.ts` — Strict JSON secret dictionary parser, unresolved-mask guard, placeholder substitution (`{{secret}}`, `{{secret:key}}`), secret expansion & recursive JSON/string redaction, URL/timeout validation, and native `node:http`/`node:https` request runner with cross-origin auth stripping and scoped TLS verification.
 - `test/helpers.test.ts` — Unit tests for `httpPlusHelpers.ts`.
 - `test/node-integration.test.ts` — Integration tests against local HTTP and self-signed HTTPS servers plus `n8n-workflow` `NodeHelpers` checks.
-- `.github/scripts/build-bundle.sh` — Builds pure-JS self-contained `n8n-nodes-http-plus.tar.gz` and `.sha256`.
-- `.github/workflows/ci.yml` — Typecheck, unit/integration test suite, and `dev` draft release updates.
-- `.github/workflows/deps.yml` — `main` -> `deps` sync and Dependabot auto-merge into `deps`.
-- `.github/workflows/release.yml` — `dev` -> `main` stable `vX.Y.0` bump, OIDC `--provenance` npm publish, GitHub Release creation, and back-merge into `dev`.
+- `.github/scripts/package.sh` — Builds and loads the npm tarball and portable archive using the host `n8n-workflow`.
+- `.github/workflows/ci.yml` and `dev-draft.yml` — Validate changes and publish tested dev bundles as a tagless draft.
+- `.github/workflows/release.yml` and `.github/releases.json` — Build and publish stable packages and record version allocations.
+- `.github/workflows/trivy.yml` and `trivy-scheduled.yml` — Verify dependencies and propose npm fixes from matched scan results.
+- `.github/workflows/merge-updates.yml` and `sync.yml` — Integrate vetted dependency updates into `main` and synchronize `dev`.
