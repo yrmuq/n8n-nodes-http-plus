@@ -1,3 +1,4 @@
+import { NodeFailure } from './errors';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { URL } from 'node:url';
@@ -40,10 +41,10 @@ export interface HttpResponseResult {
 function assertValidSecretKey(key: string): string {
 	const trimmed = key.trim();
 	if (!trimmed) {
-		throw new Error('Secret alias key must not be empty.');
+		throw new NodeFailure('HTTP-001', 'Secret alias key must not be empty.');
 	}
 	if (FORBIDDEN_KEYS.has(trimmed)) {
-		throw new Error(`Secret alias key "${trimmed}" is reserved and cannot be used.`);
+		throw new NodeFailure('HTTP-002', `Secret alias key "${trimmed}" is reserved and cannot be used.`);
 	}
 	return trimmed;
 }
@@ -63,37 +64,38 @@ export function parseSecretsMap(rawValue: unknown): Record<string, string> {
 	if (typeof rawValue === 'string') {
 		const trimmed = rawValue.trim();
 		if (trimmed.length === 0) {
-			throw new Error('HTTP+ Secrets "Secrets" must not be empty.');
+			throw new NodeFailure('HTTP-003', 'HTTP+ Secrets "Secrets" must not be empty.');
 		}
 		try {
 			parsed = JSON.parse(trimmed);
 		} catch {
-			throw new Error('HTTP+ Secrets must be a valid JSON object ({"alias": "token"}).');
+			throw new NodeFailure('HTTP-004', 'HTTP+ Secrets must be a valid JSON object ({"alias": "token"}).');
 		}
 	} else {
 		parsed = rawValue;
 	}
 
 	if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-		throw new Error('HTTP+ Secrets must be a JSON object mapping aliases to tokens.');
+		throw new NodeFailure('HTTP-005', 'HTTP+ Secrets must be a JSON object mapping aliases to tokens.');
 	}
 
 	const entries = Object.entries(parsed as Record<string, unknown>);
 	if (entries.length === 0) {
-		throw new Error('HTTP+ Secrets JSON object must contain at least one alias.');
+		throw new NodeFailure('HTTP-006', 'HTTP+ Secrets JSON object must contain at least one alias.');
 	}
 
 	const result: Record<string, string> = {};
 	for (const [rawKey, rawVal] of entries) {
 		const key = assertValidSecretKey(rawKey);
 		if (Object.hasOwn(result, key)) {
-			throw new Error(`Duplicate secret alias "${key}" in HTTP+ Secrets.`);
+			throw new NodeFailure('HTTP-007', `Duplicate secret alias "${key}" in HTTP+ Secrets.`);
 		}
 		if (typeof rawVal !== 'string' || rawVal.trim().length === 0) {
-			throw new Error(`Secret value for alias "${key}" must be a non-empty string.`);
+			throw new NodeFailure('HTTP-008', `Secret value for alias "${key}" must be a non-empty string.`);
 		}
 		if (isMaskedSentinel(rawVal.trim())) {
-			throw new Error(
+			throw new NodeFailure(
+				'HTTP-009',
 				`Secret value for alias "${key}" is an unresolved mask ("***"). Re-save the token in HTTP+ Secrets.`,
 			);
 		}
@@ -111,15 +113,16 @@ export function resolveSecretValue(
 	rawKey: unknown,
 ): string {
 	if (typeof rawKey !== 'string' || rawKey.trim().length === 0) {
-		throw new Error('Secret Key must not be empty.');
+		throw new NodeFailure('HTTP-010', 'Secret Key must not be empty.');
 	}
 	const key = rawKey.trim();
 	if (FORBIDDEN_KEYS.has(key) || !Object.hasOwn(secretsMap, key)) {
-		throw new Error(`Secret key "${key}" was not found in HTTP+ Secrets.`);
+		throw new NodeFailure('HTTP-011', `Secret key "${key}" was not found in HTTP+ Secrets.`);
 	}
 	const val = secretsMap[key];
 	if (isMaskedSentinel(val.trim())) {
-		throw new Error(
+		throw new NodeFailure(
+			'HTTP-009',
 			`Secret value for alias "${key}" is an unresolved mask ("***"). Re-save the token in HTTP+ Secrets.`,
 		);
 	}
@@ -143,7 +146,7 @@ export function substituteSecretPlaceholders(
 			return resolveSecretValue(secretsMap, namedKey);
 		}
 		if (selectedSecret === undefined) {
-			throw new Error('Placeholder "{{secret}}" requires a valid Secret Key.');
+			throw new NodeFailure('HTTP-012', 'Placeholder "{{secret}}" requires a valid Secret Key.');
 		}
 		return selectedSecret;
 	});
@@ -239,7 +242,7 @@ export function parseOptionalTimeoutSeconds(rawValue: unknown, fieldLabel: strin
 	}
 	const seconds = typeof rawValue === 'number' ? rawValue : Number(rawValue);
 	if (!Number.isFinite(seconds) || seconds < 0) {
-		throw new Error(`${fieldLabel} must be a non-negative number of seconds.`);
+		throw new NodeFailure('HTTP-013', `${fieldLabel} must be a non-negative number of seconds.`);
 	}
 	if (seconds === 0) {
 		return undefined;
@@ -249,7 +252,7 @@ export function parseOptionalTimeoutSeconds(rawValue: unknown, fieldLabel: strin
 		return 1;
 	}
 	if (ms > MAX_TIMEOUT_MS) {
-		throw new Error(`${fieldLabel} exceeds maximum supported timeout.`);
+		throw new NodeFailure('HTTP-014', `${fieldLabel} exceeds maximum supported timeout.`);
 	}
 	return ms;
 }
@@ -259,16 +262,16 @@ export function parseOptionalTimeoutSeconds(rawValue: unknown, fieldLabel: strin
  */
 export function validateHttpUrl(rawUrl: unknown): URL {
 	if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
-		throw new Error('URL must not be empty.');
+		throw new NodeFailure('HTTP-015', 'URL must not be empty.');
 	}
 	let parsed: URL;
 	try {
 		parsed = new URL(rawUrl.trim());
 	} catch {
-		throw new Error('URL is not a valid HTTP/HTTPS URL.');
+		throw new NodeFailure('HTTP-016', 'URL is not a valid HTTP/HTTPS URL.');
 	}
 	if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-		throw new Error(`Unsupported URL protocol "${parsed.protocol}". Only http: and https: are allowed.`);
+		throw new NodeFailure('HTTP-017', `Unsupported URL protocol "${parsed.protocol}". Only http: and https: are allowed.`);
 	}
 	return parsed;
 }
@@ -379,7 +382,7 @@ function performSingleRequest(
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		if (timeoutMs !== undefined) {
 			timer = setTimeout(() => {
-				req.destroy(new Error(`HTTP request timed out after ${timeoutMs}ms.`));
+				req.destroy(new NodeFailure('HTTP-018', `HTTP request timed out after ${timeoutMs}ms.`));
 			}, timeoutMs);
 		}
 
@@ -429,7 +432,7 @@ export async function executeHttpRequest(input: HttpRequestInput): Promise<HttpR
 		const remainingMs =
 			deadline !== undefined ? Math.max(1, deadline - Date.now()) : undefined;
 		if (deadline !== undefined && Date.now() >= deadline) {
-			throw new Error(`HTTP request timed out after ${input.timeoutMs}ms.`);
+			throw new NodeFailure('HTTP-018', `HTTP request timed out after ${input.timeoutMs}ms.`);
 		}
 
 		const response = await performSingleRequest(
@@ -452,7 +455,7 @@ export async function executeHttpRequest(input: HttpRequestInput): Promise<HttpR
 		}
 
 		if (hop === maxHops) {
-			throw new Error(`Exceeded maximum redirects (${maxHops}).`);
+			throw new NodeFailure('HTTP-019', `Exceeded maximum redirects (${maxHops}).`);
 		}
 
 		const nextUrl = validateHttpUrl(new URL(rawLocation, currentUrl).toString());
@@ -473,5 +476,5 @@ export async function executeHttpRequest(input: HttpRequestInput): Promise<HttpR
 		currentUrl = nextUrl;
 	}
 
-	throw new Error('HTTP redirect loop terminated unexpectedly.');
+	throw new NodeFailure('HTTP-020', 'HTTP redirect loop terminated unexpectedly.');
 }

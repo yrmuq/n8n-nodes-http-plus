@@ -513,7 +513,7 @@ describe('HttpPlus node integration', () => {
 				),
 			(err: unknown) => {
 				assert.ok(err instanceof NodeOperationError);
-				assert.equal(err.message, 'HTTP request failed with status 401 Unauthorized.');
+				assert.equal(err.message, '[HTTP-025] HTTP request failed with status 401 Unauthorized.');
 				return true;
 			},
 		);
