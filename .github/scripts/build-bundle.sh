@@ -1,21 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-OUT_DIR="${1:-app}"
-mkdir -p "$OUT_DIR"
+output=$(realpath -m "$1")
+mkdir -p "$output"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
 
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+name=$(node -p 'require("./package.json").name')
+package_dir="$stage/bundle/$name"
+mkdir -p "$package_dir"
+cp -R dist README.md LICENSE package.json "$package_dir/"
 
-PKG_DIR="$STAGE/@yrmuq/n8n-nodes-http-plus"
-mkdir -p "$PKG_DIR"
-cp -R dist README.md LICENSE package.json "$PKG_DIR/"
-chmod -R a+rX "$STAGE/@yrmuq"
+if [[ $(node -p 'Object.keys(require("./package.json").dependencies || {}).length') != 0 ]]; then
+  cp package.json package-lock.json "$stage/"
+  npm ci --prefix "$stage" --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund
+  mv "$stage/node_modules" "$package_dir/"
+fi
 
-ARCHIVE="$OUT_DIR/n8n-nodes-http-plus.tar.gz"
-tar -czf "$ARCHIVE" -C "$STAGE" @yrmuq
-(
-  cd "$OUT_DIR"
-  sha256sum "n8n-nodes-http-plus.tar.gz" > "n8n-nodes-http-plus.tar.gz.sha256"
-)
-ls -lh "$ARCHIVE" "${ARCHIVE}.sha256"
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -czf "$output/${name##*/}.tar.gz" -C "$stage/bundle" @yrmuq
