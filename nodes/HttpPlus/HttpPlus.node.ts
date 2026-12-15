@@ -1,4 +1,5 @@
 import { NodeFailure, formatFailure } from './errors';
+import type { Readable } from 'node:stream';
 import type {
 	IDataObject,
 	IExecuteFunctions,
@@ -17,6 +18,7 @@ import {
 	redactSecrets,
 	resolveSecretValue,
 	sanitizeErrorMessage,
+	setOwnProperty,
 	substituteSecretPlaceholders,
 	validateHttpUrl,
 } from './httpPlusHelpers';
@@ -81,7 +83,7 @@ function substituteJsonDeep(
 		const out: Record<string, unknown> = {};
 		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
 			const cleanKey = substituteSecretPlaceholders(k, secretsMap, selectedSecret);
-			out[cleanKey] = substituteJsonDeep(v, secretsMap, selectedSecret);
+			setOwnProperty(out, cleanKey, substituteJsonDeep(v, secretsMap, selectedSecret));
 		}
 		return out;
 	}
@@ -608,8 +610,8 @@ export class HttpPlus implements INodeType {
 		let secretsToRedact: string[] = [];
 
 		if (secretMode !== 'none') {
-			const creds = (await this.getCredentials('httpPlusSecrets')) as Record<string, unknown>;
 			try {
+				const creds = (await this.getCredentials('httpPlusSecrets')) as Record<string, unknown>;
 				secretsMap = parseSecretsMap(creds.secrets);
 				secretsToRedact = expandSecretsForRedaction(secretsMap);
 			} catch (error) {
@@ -663,6 +665,7 @@ export class HttpPlus implements INodeType {
 				}
 
 				const headers: Record<string, string> = {};
+				const sensitiveHeaders: string[] = [];
 				if (this.getNodeParameter('sendHeaders', i, false)) {
 					for (const pair of getFixedCollectionPairs(this, 'headerParameters', i)) {
 						const rawName = typeof pair.name === 'string' ? pair.name.trim() : '';
@@ -676,6 +679,9 @@ export class HttpPlus implements INodeType {
 							secretMode === 'none'
 								? rawVal
 								: substituteSecretPlaceholders(rawVal, secretsMap, selectedSecret);
+						if (secretMode !== 'none' && (rawName.includes('{{secret') || rawVal.includes('{{secret'))) {
+							sensitiveHeaders.push(name);
+						}
 						setHeaderCaseInsensitive(headers, name, val);
 					}
 				}
@@ -688,6 +694,7 @@ export class HttpPlus implements INodeType {
 					if (!headerName) {
 						throw new NodeFailure('HTTP-021', 'Header Name must not be empty.');
 					}
+					sensitiveHeaders.push(headerName);
 					setHeaderCaseInsensitive(headers, headerName, selectedSecret);
 				} else if (secretMode === 'query' && selectedSecret !== undefined) {
 					const queryName = (this.getNodeParameter('secretQueryName', i, 'api_key') as string).trim();
@@ -709,14 +716,14 @@ export class HttpPlus implements INodeType {
 				}
 
 				// Build request body
-				let bodyBuffer: Buffer | undefined;
+				let bodyPayload: Buffer | Readable | undefined;
 				if (this.getNodeParameter('sendBody', i, false)) {
 					const contentType = this.getNodeParameter('contentType', i, 'json') as string;
 					if (contentType === 'json') {
 						const specifyBody = this.getNodeParameter('specifyBody', i, 'json') as string;
 						let payload: unknown;
 						if (specifyBody === 'keypair') {
-							const obj: Record<string, string> = {};
+							const obj: Record<string, unknown> = {};
 							for (const pair of getFixedCollectionPairs(this, 'bodyParameters', i)) {
 								const rawName = typeof pair.name === 'string' ? pair.name.trim() : '';
 								if (!rawName) continue;
@@ -725,10 +732,13 @@ export class HttpPlus implements INodeType {
 										? rawName
 										: substituteSecretPlaceholders(rawName, secretsMap, selectedSecret);
 								const rawVal = pair.value !== undefined && pair.value !== null ? String(pair.value) : '';
-								obj[name] =
+								setOwnProperty(
+									obj,
+									name,
 									secretMode === 'none'
 										? rawVal
-										: substituteSecretPlaceholders(rawVal, secretsMap, selectedSecret);
+										: substituteSecretPlaceholders(rawVal, secretsMap, selectedSecret),
+								);
 							}
 							payload = obj;
 						} else {
@@ -748,7 +758,7 @@ export class HttpPlus implements INodeType {
 									? parsed
 									: substituteJsonDeep(parsed, secretsMap, selectedSecret);
 						}
-						bodyBuffer = Buffer.from(JSON.stringify(payload), 'utf8');
+						bodyPayload = Buffer.from(JSON.stringify(payload), 'utf8');
 						if (!hasHeaderCaseInsensitive(headers, 'content-type')) {
 							headers['Content-Type'] = 'application/json';
 						}
@@ -768,7 +778,7 @@ export class HttpPlus implements INodeType {
 									: substituteSecretPlaceholders(rawVal, secretsMap, selectedSecret);
 							formParams.append(name, val);
 						}
-						bodyBuffer = Buffer.from(formParams.toString(), 'utf8');
+						bodyPayload = Buffer.from(formParams.toString(), 'utf8');
 						if (!hasHeaderCaseInsensitive(headers, 'content-type')) {
 							headers['Content-Type'] = 'application/x-www-form-urlencoded';
 						}
@@ -778,7 +788,7 @@ export class HttpPlus implements INodeType {
 							secretMode === 'none'
 								? rawText
 								: substituteSecretPlaceholders(rawText, secretsMap, selectedSecret);
-						bodyBuffer = Buffer.from(resolvedText, 'utf8');
+						bodyPayload = Buffer.from(resolvedText, 'utf8');
 						const rawContentType = (
 							this.getNodeParameter('rawContentType', i, 'text/plain') as string
 						).trim();
@@ -793,7 +803,9 @@ export class HttpPlus implements INodeType {
 							throw new NodeFailure('HTTP-024', 'Input Binary Field must not be empty.');
 						}
 						const metadata = this.helpers.assertBinaryData(i, fieldName);
-						bodyBuffer = await this.helpers.getBinaryDataBuffer(i, fieldName);
+						bodyPayload = metadata.id
+							? await this.helpers.getBinaryStream(metadata.id)
+							: await this.helpers.getBinaryDataBuffer(i, fieldName);
 						if (metadata.mimeType && !hasHeaderCaseInsensitive(headers, 'content-type')) {
 							headers['Content-Type'] = metadata.mimeType;
 						}
@@ -833,16 +845,19 @@ export class HttpPlus implements INodeType {
 					method,
 					url: parsedUrl.toString(),
 					headers,
-					body: bodyBuffer,
+					body: bodyPayload,
 					timeoutMs,
 					ignoreSslIssues,
 					followRedirects,
 					maxRedirects,
+					sensitiveHeaders,
+					streamResponse: responseFormat === 'file',
+					ignoreResponseCode,
 				});
 
 				failureCode = 'HTTP-031';
-				const rawBodyText = response.body.toString('utf8');
 				if (response.statusCode >= 400 && !ignoreResponseCode) {
+					const rawBodyText = response.body.toString('utf8');
 					throw new NodeFailure(
 						response.statusCode < 500 ? 'HTTP-025' : 'HTTP-026',
 						buildHttpStatusErrorMessage(
@@ -868,11 +883,17 @@ export class HttpPlus implements INodeType {
 					const mimeType = Array.isArray(contentTypeHeader)
 						? contentTypeHeader[0]
 						: contentTypeHeader;
-					const prepared = await this.helpers.prepareBinaryData(
-						response.body,
-						undefined,
-						mimeType,
-					);
+					let prepared;
+					try {
+						prepared = await this.helpers.prepareBinaryData(
+							response.stream ?? response.body,
+							undefined,
+							mimeType,
+						);
+					} catch (err) {
+						response.abortStream?.();
+						throw err;
+					}
 					returnItems.push({
 						json: fullResponse
 							? {
@@ -888,6 +909,8 @@ export class HttpPlus implements INodeType {
 					});
 					continue;
 				}
+
+				const rawBodyText = response.body.toString('utf8');
 
 				let parsedData: unknown;
 				if (responseFormat === 'text') {

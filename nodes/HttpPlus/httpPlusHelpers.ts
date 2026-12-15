@@ -1,15 +1,27 @@
 import { NodeFailure } from './errors';
 import * as http from 'node:http';
 import * as https from 'node:https';
+import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { URL } from 'node:url';
 import { CREDENTIAL_BLANKING_VALUE } from 'n8n-workflow';
 
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+const MAX_BUFFERED_RESPONSE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_ERROR_BODY_MAX_CHARS = 4000;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MASKED_LEAF_VALUE = '***';
-const PLACEHOLDER_RE = /\{\{secret(?::([A-Za-z0-9._:-]+))?\}\}/g;
+const PLACEHOLDER_RE = /\{\{secret(?::([^}\r\n]+))?\}\}/g;
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+export function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, {
+		value,
+		enumerable: true,
+		writable: true,
+		configurable: true,
+	});
+}
 
 export type SecretDeliveryMode =
 	| 'none'
@@ -23,11 +35,15 @@ export interface HttpRequestInput {
 	method: string;
 	url: string;
 	headers: Record<string, string>;
-	body?: Buffer;
+	body?: Buffer | Readable;
+	contentLength?: number;
 	timeoutMs?: number;
 	ignoreSslIssues: boolean;
 	followRedirects: boolean;
 	maxRedirects: number;
+	sensitiveHeaders?: readonly string[];
+	streamResponse?: boolean;
+	ignoreResponseCode?: boolean;
 }
 
 export interface HttpResponseResult {
@@ -35,6 +51,8 @@ export interface HttpResponseResult {
 	statusMessage: string;
 	headers: Record<string, string | string[]>;
 	body: Buffer;
+	stream?: Readable;
+	abortStream?: () => void;
 	finalUrl: string;
 }
 
@@ -152,9 +170,18 @@ export function substituteSecretPlaceholders(
 	});
 }
 
+function addEncodedVariants(expanded: Set<string>, value: string): void {
+	expanded.add(value);
+	if (value.length >= 4) {
+		expanded.add(encodeURIComponent(value));
+		const formEncoded = new URLSearchParams({ v: value }).toString().slice(2);
+		expanded.add(formEncoded);
+	}
+}
+
 /**
  * Collects unique non-empty secret strings and encodings (raw, base64, URL-encoded,
- * and `user:pass` password suffix) sorted longest-first for safe redaction.
+ * form-urlencoded, and `user:pass` password suffix) sorted longest-first for safe redaction.
  */
 export function expandSecretsForRedaction(
 	secretsMap: Record<string, string>,
@@ -167,16 +194,14 @@ export function expandSecretsForRedaction(
 		if (typeof candidate !== 'string' || candidate.length === 0) {
 			continue;
 		}
-		expanded.add(candidate);
+		addEncodedVariants(expanded, candidate);
 		if (candidate.length >= 4) {
 			expanded.add(Buffer.from(candidate, 'utf8').toString('base64'));
-			expanded.add(encodeURIComponent(candidate));
 			const colonIdx = candidate.indexOf(':');
 			if (colonIdx !== -1) {
 				const suffix = candidate.slice(colonIdx + 1);
 				if (suffix.length >= 4) {
-					expanded.add(suffix);
-					expanded.add(encodeURIComponent(suffix));
+					addEncodedVariants(expanded, suffix);
 				}
 			}
 		}
@@ -217,7 +242,7 @@ export function redactJsonValue(value: unknown, secrets: readonly string[]): unk
 	if (value && typeof value === 'object') {
 		const out: Record<string, unknown> = {};
 		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-			out[redactSecrets(k, secrets)] = redactJsonValue(v, secrets);
+			setOwnProperty(out, redactSecrets(k, secrets), redactJsonValue(v, secrets));
 		}
 		return out;
 	}
@@ -319,11 +344,20 @@ function hasHeaderCaseInsensitive(headers: Record<string, string>, name: string)
 	return Object.keys(headers).some((k) => k.toLowerCase() === lower);
 }
 
-function stripCrossOriginSensitiveHeaders(headers: Record<string, string>): Record<string, string> {
+function stripCrossOriginSensitiveHeaders(
+	headers: Record<string, string>,
+	sensitiveHeaders: readonly string[] = [],
+): Record<string, string> {
+	const sensitive = new Set(sensitiveHeaders.map((h) => h.trim().toLowerCase()).filter(Boolean));
 	const out: Record<string, string> = {};
 	for (const [k, v] of Object.entries(headers)) {
 		const lower = k.toLowerCase();
-		if (lower === 'authorization' || lower === 'proxy-authorization' || lower === 'cookie') {
+		if (
+			lower === 'authorization' ||
+			lower === 'proxy-authorization' ||
+			lower === 'cookie' ||
+			sensitive.has(lower)
+		) {
 			continue;
 		}
 		out[k] = v;
@@ -347,15 +381,23 @@ function performSingleRequest(
 	method: string,
 	targetUrl: URL,
 	headers: Record<string, string>,
-	body: Buffer | undefined,
+	body: Buffer | Readable | undefined,
+	contentLength: number | undefined,
 	timeoutMs: number | undefined,
 	ignoreSslIssues: boolean,
+	shouldStreamResponse: (statusCode: number, locationHeader: string | undefined) => boolean,
 ): Promise<HttpResponseResult> {
 	return new Promise<HttpResponseResult>((resolve, reject) => {
 		const isHttps = targetUrl.protocol === 'https:';
 		const reqHeaders = { ...headers };
-		if (body !== undefined && !hasHeaderCaseInsensitive(reqHeaders, 'content-length')) {
+		if (Buffer.isBuffer(body) && !hasHeaderCaseInsensitive(reqHeaders, 'content-length')) {
 			reqHeaders['Content-Length'] = String(body.length);
+		} else if (
+			body !== undefined &&
+			contentLength !== undefined &&
+			!hasHeaderCaseInsensitive(reqHeaders, 'content-length')
+		) {
+			reqHeaders['Content-Length'] = String(contentLength);
 		}
 
 		const requestOptions: https.RequestOptions = {
@@ -368,10 +410,17 @@ function performSingleRequest(
 		};
 
 		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const clearTimer = () => {
+			if (timer !== undefined) {
+				clearTimeout(timer);
+				timer = undefined;
+			}
+		};
 		const finishError = (err: unknown) => {
 			if (settled) return;
 			settled = true;
-			if (timer !== undefined) clearTimeout(timer);
+			clearTimer();
 			reject(err instanceof Error ? err : new Error(String(err)));
 		};
 
@@ -379,7 +428,6 @@ function performSingleRequest(
 			? https.request(requestOptions)
 			: http.request(requestOptions);
 
-		let timer: ReturnType<typeof setTimeout> | undefined;
 		if (timeoutMs !== undefined) {
 			timer = setTimeout(() => {
 				req.destroy(new NodeFailure('HTTP-018', `HTTP request timed out after ${timeoutMs}ms.`));
@@ -389,17 +437,59 @@ function performSingleRequest(
 		req.on('error', finishError);
 
 		req.on('response', (res) => {
+			const statusCode = res.statusCode ?? 0;
+			const locationHeader = res.headers.location;
+			const rawLocation = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;
+			if (shouldStreamResponse(statusCode, rawLocation)) {
+				if (settled) return;
+				settled = true;
+				res.once('end', clearTimer);
+				res.once('close', clearTimer);
+				res.once('error', clearTimer);
+				resolve({
+					statusCode,
+					statusMessage: res.statusMessage ?? '',
+					headers: res.headers as Record<string, string | string[]>,
+					body: Buffer.alloc(0),
+					stream: res,
+					abortStream: () => {
+						clearTimer();
+						req.destroy();
+					},
+					finalUrl: targetUrl.toString(),
+				});
+				return;
+			}
+
 			const chunks: Buffer[] = [];
+			let totalBytes = 0;
 			res.on('data', (chunk: Buffer | string) => {
-				chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+				const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+				totalBytes += buf.length;
+				if (totalBytes > MAX_BUFFERED_RESPONSE_BYTES) {
+					const err = new NodeFailure(
+						'HTTP-030',
+						`HTTP response exceeded maximum buffered size (${MAX_BUFFERED_RESPONSE_BYTES} bytes).`,
+					);
+					finishError(err);
+					res.destroy();
+					req.destroy();
+					return;
+				}
+				chunks.push(buf);
 			});
 			res.on('error', finishError);
+			res.on('close', () => {
+				if (!settled && !res.readableEnded) {
+					finishError(new NodeFailure('HTTP-018', 'HTTP response stream closed unexpectedly.'));
+				}
+			});
 			res.on('end', () => {
 				if (settled) return;
 				settled = true;
-				if (timer !== undefined) clearTimeout(timer);
+				clearTimer();
 				resolve({
-					statusCode: res.statusCode ?? 0,
+					statusCode,
 					statusMessage: res.statusMessage ?? '',
 					headers: res.headers as Record<string, string | string[]>,
 					body: Buffer.concat(chunks),
@@ -408,22 +498,32 @@ function performSingleRequest(
 			});
 		});
 
-		if (body !== undefined && body.length > 0) {
-			req.write(body);
+		if (Buffer.isBuffer(body)) {
+			if (body.length > 0) {
+				req.write(body);
+			}
+			req.end();
+		} else if (body) {
+			void pipeline(body, req).catch((err) => {
+				req.destroy(err instanceof Error ? err : new Error(String(err)));
+				finishError(err);
+			});
+		} else {
+			req.end();
 		}
-		req.end();
 	});
 }
 
 /**
  * Executes an HTTP/HTTPS request with scoped TLS control, timeouts, and
- * redirect handling that strips auth/cookie headers on cross-origin hops.
+ * redirect handling that strips auth/cookie and sensitive headers on cross-origin hops.
  */
 export async function executeHttpRequest(input: HttpRequestInput): Promise<HttpResponseResult> {
 	let currentUrl = validateHttpUrl(input.url);
 	let currentMethod = input.method.toUpperCase();
 	let currentHeaders = normalizeHeaders(input.headers);
 	let currentBody = input.body;
+	let currentContentLength = input.contentLength;
 
 	const deadline = input.timeoutMs !== undefined ? Date.now() + input.timeoutMs : undefined;
 	const maxHops = input.followRedirects ? Math.max(0, input.maxRedirects) : 0;
@@ -435,13 +535,28 @@ export async function executeHttpRequest(input: HttpRequestInput): Promise<HttpR
 			throw new NodeFailure('HTTP-018', `HTTP request timed out after ${input.timeoutMs}ms.`);
 		}
 
+		const isRedirectHop = (statusCode: number, rawLocation: string | undefined): boolean =>
+			Boolean(
+				input.followRedirects &&
+					REDIRECT_STATUS_CODES.has(statusCode) &&
+					rawLocation &&
+					hop < maxHops,
+			);
+
 		const response = await performSingleRequest(
 			currentMethod,
 			currentUrl,
 			currentHeaders,
 			currentBody,
+			currentContentLength,
 			remainingMs,
 			input.ignoreSslIssues,
+			(statusCode, rawLocation) =>
+				Boolean(
+					input.streamResponse &&
+						!isRedirectHop(statusCode, rawLocation) &&
+						(statusCode < 400 || input.ignoreResponseCode),
+				),
 		);
 
 		const locationHeader = response.headers.location;
@@ -460,17 +575,20 @@ export async function executeHttpRequest(input: HttpRequestInput): Promise<HttpR
 
 		const nextUrl = validateHttpUrl(new URL(rawLocation, currentUrl).toString());
 		if (nextUrl.origin !== currentUrl.origin) {
-			currentHeaders = stripCrossOriginSensitiveHeaders(currentHeaders);
+			currentHeaders = stripCrossOriginSensitiveHeaders(currentHeaders, input.sensitiveHeaders);
 		}
 
 		if (
-			response.statusCode === 303 ||
+			(response.statusCode === 303 && currentMethod !== 'HEAD') ||
 			((response.statusCode === 301 || response.statusCode === 302) &&
 				currentMethod === 'POST')
 		) {
 			currentMethod = 'GET';
 			currentBody = undefined;
+			currentContentLength = undefined;
 			currentHeaders = stripBodyHeaders(currentHeaders);
+		} else if (currentBody !== undefined && !Buffer.isBuffer(currentBody)) {
+			throw new NodeFailure('HTTP-030', 'Cannot replay streamed binary body across HTTP redirect.');
 		}
 
 		currentUrl = nextUrl;

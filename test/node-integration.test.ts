@@ -6,6 +6,7 @@ import * as http from 'node:http';
 import * as https from 'node:https';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { Readable } from 'node:stream';
 import type { IBinaryData, IExecuteFunctions, INode, INodeExecutionData, INodeParameters } from 'n8n-workflow';
 import { CREDENTIAL_BLANKING_VALUE, NodeHelpers, NodeOperationError } from 'n8n-workflow';
 import { HttpPlusSecrets } from '../credentials/HttpPlusSecrets.credentials';
@@ -91,15 +92,37 @@ function createMockExecuteContext(opts: {
 				}
 				return Buffer.from(bin.data, 'base64');
 			},
+			getBinaryStream: async (id: string): Promise<Readable> => {
+				for (const item of items) {
+					for (const bin of Object.values(item.binary ?? {})) {
+						if (bin.id === id) {
+							return Readable.from([Buffer.from(bin.data, 'base64')]);
+						}
+					}
+				}
+				throw new Error(`Missing binary stream "${id}"`);
+			},
 			prepareBinaryData: async (
-				data: Buffer,
+				data: Buffer | Readable,
 				filePath?: string,
 				mimeType?: string,
-			): Promise<IBinaryData> => ({
-				data: data.toString('base64'),
-				fileName: filePath,
-				mimeType: mimeType ?? 'application/octet-stream',
-			}),
+			): Promise<IBinaryData> => {
+				let buffer: Buffer;
+				if (Buffer.isBuffer(data)) {
+					buffer = data;
+				} else {
+					const chunks: Buffer[] = [];
+					for await (const chunk of data) {
+						chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+					}
+					buffer = Buffer.concat(chunks);
+				}
+				return {
+					data: buffer.toString('base64'),
+					fileName: filePath,
+					mimeType: mimeType ?? 'application/octet-stream',
+				};
+			},
 		},
 	} as unknown as IExecuteFunctions;
 }
@@ -159,6 +182,7 @@ describe('HttpPlus node integration', () => {
 								url: req.url,
 								echoAuth: req.headers.authorization ?? null,
 								echoHeader: req.headers['x-api-key'] ?? null,
+								echoCustom: req.headers['x-secret-header'] ?? null,
 								body,
 							}),
 						);
@@ -674,5 +698,115 @@ describe('HttpPlus node integration', () => {
 				return true;
 			},
 		);
+	});
+
+	it('strips custom secret headers on cross-origin redirect, streams binary payloads, handles missing credentials with HTTP-029, and avoids __proto__ pollution', async () => {
+		const node = new HttpPlus();
+		const creds = {
+			httpPlusSecrets: {
+				secrets: JSON.stringify({ alerts: 'HdrSecret#88', 'team/ops': 'SlashSecret#99' }),
+			},
+		};
+
+		// Cross-origin redirect must strip secretMode=header AND headerParameters containing {{secret:...}}
+		captured.length = 0;
+		captured2.length = 0;
+		const redirectOut = await node.execute.call(
+			createMockExecuteContext({
+				parameters: {
+					method: 'GET',
+					url: `${httpUrl}/redirect-cross-origin`,
+					secretMode: 'header',
+					secretKey: 'alerts',
+					secretHeaderName: 'X-API-Key',
+					sendHeaders: true,
+					headerParameters: {
+						parameter: [{ name: 'X-Secret-Header', value: '{{secret:team/ops}}' }],
+					},
+					options: { followRedirects: true },
+				},
+				credentials: creds,
+			}),
+		);
+		assert.equal(redirectOut[0][0].json.echoHeader, null);
+		assert.equal(redirectOut[0][0].json.echoCustom, null);
+		assert.equal(captured2.at(-1)!.headers['x-api-key'], undefined);
+		assert.equal(captured2.at(-1)!.headers['x-secret-header'], undefined);
+
+		// Missing credentials throws NodeOperationError with [HTTP-029]
+		await assert.rejects(
+			() =>
+				node.execute.call(
+					createMockExecuteContext({
+						parameters: {
+							method: 'GET',
+							url: `${httpUrl}/echo`,
+							secretMode: 'bearer',
+							secretKey: 'alerts',
+							options: {},
+						},
+						credentials: {},
+					}),
+				),
+			(err: unknown) => {
+				assert.ok(err instanceof NodeOperationError);
+				assert.match(err.message, /\[HTTP-029\]/);
+				return true;
+			},
+		);
+
+		// Streamed binary upload (via metadata.id -> getBinaryStream) + streamed responseFormat='file'
+		captured.length = 0;
+		const streamOut = await node.execute.call(
+			createMockExecuteContext({
+				parameters: {
+					method: 'POST',
+					url: `${httpUrl}/echo`,
+					secretMode: 'none',
+					sendBody: true,
+					contentType: 'binaryData',
+					inputDataFieldName: 'upload',
+					options: { responseFormat: 'file', outputPropertyName: 'dl' },
+				},
+				credentials: creds,
+				inputItems: [
+					{
+						json: {},
+						binary: {
+							upload: {
+								id: 'stream-id-1',
+								data: Buffer.from('streamed-upload-payload').toString('base64'),
+								mimeType: 'application/octet-stream',
+							},
+						},
+					},
+				],
+			}),
+		);
+		assert.equal(captured.at(-1)!.body, 'streamed-upload-payload');
+		const downloadedJson = JSON.parse(
+			Buffer.from(streamOut[0][0].binary!.dl.data, 'base64').toString('utf8'),
+		) as Record<string, unknown>;
+		assert.equal(downloadedJson.body, 'streamed-upload-payload');
+
+		// __proto__ key in bodyParameters keypair must not pollute Object.prototype
+		await node.execute.call(
+			createMockExecuteContext({
+				parameters: {
+					method: 'POST',
+					url: `${httpUrl}/echo`,
+					secretMode: 'none',
+					sendBody: true,
+					contentType: 'json',
+					specifyBody: 'keypair',
+					bodyParameters: {
+						parameter: [{ name: '__proto__', value: 'polluted-test' }],
+					},
+					options: {},
+				},
+				credentials: creds,
+			}),
+		);
+		assert.equal(({} as Record<string, unknown>).polluted, undefined);
 	});
 });

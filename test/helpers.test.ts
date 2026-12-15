@@ -1,8 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as http from 'node:http';
+import { Readable } from 'node:stream';
 import { CREDENTIAL_BLANKING_VALUE } from 'n8n-workflow';
 import {
 	buildHttpStatusErrorMessage,
+	executeHttpRequest,
 	expandSecretsForRedaction,
 	parseOptionalTimeoutSeconds,
 	parseSecretsMap,
@@ -84,6 +87,11 @@ describe('substituteSecretPlaceholders', () => {
 			substituteSecretPlaceholders('https://host/hook?t={{secret}}&b={{secret:backups}}', map, 'TokA'),
 			'https://host/hook?t=TokA&b=TokB',
 		);
+		const slashMap = parseSecretsMap('{"team/alerts":"TokSlash","ops@prod":"TokAt"}');
+		assert.equal(
+			substituteSecretPlaceholders('https://host/hook?a={{secret:team/alerts}}&b={{secret:ops@prod}}', slashMap),
+			'https://host/hook?a=TokSlash&b=TokAt',
+		);
 		assert.throws(() => substituteSecretPlaceholders('Bearer {{secret}}', map));
 		assert.throws(() => substituteSecretPlaceholders('Bearer {{secret:unknown}}', map));
 	});
@@ -113,6 +121,19 @@ describe('redaction, error formatting, URL, and timeout helpers', () => {
 			nested: [{ token: '[REDACTED]', safe: 'ok' }],
 			'[REDACTED]': 'value',
 		});
+
+		const protoInput = JSON.parse('{"__proto__":{"polluted":"BotToken#2026"},"ok":"ok"}') as unknown;
+		const protoRedacted = redactJsonValue(protoInput, secrets) as Record<string, unknown>;
+		assert.equal(({} as Record<string, unknown>).polluted, undefined);
+		assert.equal(Object.getPrototypeOf(protoRedacted), Object.prototype);
+		assert.deepEqual(Object.getOwnPropertyDescriptor(protoRedacted, '__proto__')?.value, {
+			polluted: '[REDACTED]',
+		});
+
+		const formMap = parseSecretsMap('{"form":"a b!*(c)\'"}');
+		const formSecrets = expandSecretsForRedaction(formMap);
+		const formEncoded = new URLSearchParams({ token: 'a b!*(c)\'' }).toString();
+		assert.equal(redactSecrets(formEncoded, formSecrets), 'token=[REDACTED]');
 	});
 
 	it('sanitizes errors and includes error body only when opted in', () => {
@@ -138,5 +159,101 @@ describe('redaction, error formatting, URL, and timeout helpers', () => {
 		assert.equal(parseOptionalTimeoutSeconds(0, 'Timeout'), undefined);
 		assert.equal(parseOptionalTimeoutSeconds(5, 'Timeout'), 5000);
 		assert.throws(() => parseOptionalTimeoutSeconds(-2, 'Timeout'));
+	});
+
+	it('preserves HEAD on 303 redirect, supports streamed I/O, and caps buffered responses', async () => {
+		const methodsSeen: string[] = [];
+		const server = http.createServer((req, res) => {
+			methodsSeen.push(req.method ?? 'UNKNOWN');
+			if (req.url === '/redirect-303') {
+				res.writeHead(303, { Location: '/target' });
+				res.end();
+				return;
+			}
+			if (req.url === '/target') {
+				res.writeHead(200, { 'Content-Type': 'text/plain', 'X-Target': 'ok' });
+				res.end(req.method === 'HEAD' ? undefined : 'head-target');
+				return;
+			}
+			if (req.url === '/stream-echo') {
+				res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+				req.pipe(res);
+				return;
+			}
+			if (req.url === '/huge') {
+				res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+				const chunk = Buffer.alloc(1024 * 1024, 0x61);
+				let sent = 0;
+				let closed = false;
+				res.on('close', () => {
+					closed = true;
+				});
+				const pushNext = (): void => {
+					while (sent < 65 && !closed) {
+						sent++;
+						if (!res.write(chunk)) {
+							res.once('drain', pushNext);
+							return;
+						}
+					}
+					if (!closed) {
+						res.end();
+					}
+				};
+				pushNext();
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+
+		await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+		const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+		try {
+			const headRes = await executeHttpRequest({
+				method: 'HEAD',
+				url: `${baseUrl}/redirect-303`,
+				headers: {},
+				followRedirects: true,
+				maxRedirects: 5,
+				ignoreSslIssues: false,
+			});
+			assert.equal(headRes.statusCode, 200);
+			assert.deepEqual(methodsSeen, ['HEAD', 'HEAD']);
+
+			const streamRes = await executeHttpRequest({
+				method: 'POST',
+				url: `${baseUrl}/stream-echo`,
+				headers: { 'Content-Type': 'application/octet-stream' },
+				body: Readable.from([Buffer.from('hello '), Buffer.from('stream')]),
+				followRedirects: true,
+				maxRedirects: 5,
+				ignoreSslIssues: false,
+				streamResponse: true,
+			});
+			assert.ok(streamRes.stream);
+			const chunks: Buffer[] = [];
+			for await (const chunk of streamRes.stream) {
+				chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+			}
+			assert.equal(Buffer.concat(chunks).toString('utf8'), 'hello stream');
+
+			await assert.rejects(
+				() =>
+					executeHttpRequest({
+						method: 'GET',
+						url: `${baseUrl}/huge`,
+						headers: {},
+						followRedirects: false,
+						maxRedirects: 0,
+						ignoreSslIssues: false,
+					}),
+				/maximum buffered size/i,
+			);
+		} finally {
+			server.closeAllConnections?.();
+			await new Promise<void>((r) => server.close(() => r()));
+		}
 	});
 });

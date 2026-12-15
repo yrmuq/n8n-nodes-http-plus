@@ -2,10 +2,11 @@
 
 ## Required Behavior
 
-- Keep secret values from `HTTP+ Secrets` out of node parameters, `$json`, binary metadata, output headers, and error messages; redact all parsed secret values (plus `base64`, `encodeURIComponent`, and `user:pass` password suffix variants for length >= 4) before returning output or throwing errors.
+- Keep secret values from `HTTP+ Secrets` out of node parameters, `$json`, binary metadata, output headers, and error messages; redact all parsed secret values (plus `base64`, `encodeURIComponent`, `URLSearchParams` form-urlencoded, and `user:pass` password suffix variants for length >= 4) before returning output or throwing errors.
 - Keep `options.includeErrorBodyOnError` disabled by default; when enabled, redact all secrets from error response bodies and truncate long tails before surfacing in errors.
 - Never attach nested `options.*` (`collection`) dependencies to top-level parameter `displayOptions`, because `n8n-workflow`'s `NodeHelpers.getNodeParameters` `onlySimpleTypes` pass drops dependent top-level fields.
-- Strip `Authorization`, `Proxy-Authorization`, and `Cookie` headers when following HTTP redirects to a different origin (`protocol + host + port`).
+- Strip `Authorization`, `Proxy-Authorization`, `Cookie`, and custom secret headers (`secretMode: 'header'` or headers referencing `{{secret...}}`) when following HTTP redirects to a different origin (`protocol + host + port`).
+- Enforce a 64 MiB cap on buffered responses while streaming binary uploads (`getBinaryStream`) and `responseFormat: 'file'` downloads.
 
 ## External Compatibility Constraints
 
