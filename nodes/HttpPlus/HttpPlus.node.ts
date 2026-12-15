@@ -1,3 +1,4 @@
+import { NodeFailure, formatFailure } from './errors';
 import type {
 	IDataObject,
 	IExecuteFunctions,
@@ -600,7 +601,7 @@ export class HttpPlus implements INodeType {
 
 		const secretMode = this.getNodeParameter('secretMode', 0, 'bearer') as SecretDeliveryMode;
 		if (!VALID_SECRET_MODES.has(secretMode)) {
-			throw new NodeOperationError(this.getNode(), 'Invalid Secret Mode.');
+			throw new NodeOperationError(this.getNode(), '[HTTP-028] Invalid Secret Mode.');
 		}
 
 		let secretsMap: Record<string, string> = {};
@@ -614,7 +615,7 @@ export class HttpPlus implements INodeType {
 			} catch (error) {
 				throw new NodeOperationError(
 					this.getNode(),
-					sanitizeErrorMessage(error, []),
+					formatFailure(error, sanitizeErrorMessage(error, []), 'HTTP-029'),
 				);
 			}
 		}
@@ -622,6 +623,7 @@ export class HttpPlus implements INodeType {
 		const returnItems: INodeExecutionData[] = [];
 
 		for (let i = 0; i < items.length; i++) {
+			let failureCode = 'HTTP-031';
 			try {
 				const method = String(this.getNodeParameter('method', i, 'GET')).toUpperCase();
 				const rawUrl = this.getNodeParameter('url', i, '') as string;
@@ -684,13 +686,13 @@ export class HttpPlus implements INodeType {
 				} else if (secretMode === 'header' && selectedSecret !== undefined) {
 					const headerName = (this.getNodeParameter('secretHeaderName', i, 'X-API-Key') as string).trim();
 					if (!headerName) {
-						throw new Error('Header Name must not be empty.');
+						throw new NodeFailure('HTTP-021', 'Header Name must not be empty.');
 					}
 					setHeaderCaseInsensitive(headers, headerName, selectedSecret);
 				} else if (secretMode === 'query' && selectedSecret !== undefined) {
 					const queryName = (this.getNodeParameter('secretQueryName', i, 'api_key') as string).trim();
 					if (!queryName) {
-						throw new Error('Query Parameter Name must not be empty.');
+						throw new NodeFailure('HTTP-022', 'Query Parameter Name must not be empty.');
 					}
 					parsedUrl.searchParams.set(queryName, selectedSecret);
 				} else if (secretMode === 'basic' && selectedSecret !== undefined) {
@@ -736,7 +738,7 @@ export class HttpPlus implements INodeType {
 								try {
 									parsed = JSON.parse(rawJson);
 								} catch {
-									throw new Error('JSON body is not valid JSON.');
+									throw new NodeFailure('HTTP-023', 'JSON body is not valid JSON.');
 								}
 							} else {
 								parsed = rawJson;
@@ -788,7 +790,7 @@ export class HttpPlus implements INodeType {
 							this.getNodeParameter('inputDataFieldName', i, 'data') as string
 						).trim();
 						if (!fieldName) {
-							throw new Error('Input Binary Field must not be empty.');
+							throw new NodeFailure('HTTP-024', 'Input Binary Field must not be empty.');
 						}
 						const metadata = this.helpers.assertBinaryData(i, fieldName);
 						bodyBuffer = await this.helpers.getBinaryDataBuffer(i, fieldName);
@@ -826,6 +828,7 @@ export class HttpPlus implements INodeType {
 					this.getNodeParameter('options.ignoreResponseCode', i, false),
 				);
 
+				failureCode = 'HTTP-030';
 				const response = await executeHttpRequest({
 					method,
 					url: parsedUrl.toString(),
@@ -837,10 +840,11 @@ export class HttpPlus implements INodeType {
 					maxRedirects,
 				});
 
+				failureCode = 'HTTP-031';
 				const rawBodyText = response.body.toString('utf8');
 				if (response.statusCode >= 400 && !ignoreResponseCode) {
-					throw new NodeOperationError(
-						this.getNode(),
+					throw new NodeFailure(
+						response.statusCode < 500 ? 'HTTP-025' : 'HTTP-026',
 						buildHttpStatusErrorMessage(
 							response.statusCode,
 							response.statusMessage,
@@ -848,7 +852,6 @@ export class HttpPlus implements INodeType {
 							includeErrorBody,
 							secretsToRedact,
 						),
-						{ itemIndex: i },
 					);
 				}
 
@@ -893,7 +896,7 @@ export class HttpPlus implements INodeType {
 					try {
 						parsedData = redactJsonValue(JSON.parse(rawBodyText), secretsToRedact);
 					} catch {
-						throw new Error('Response body is not valid JSON.');
+						throw new NodeFailure('HTTP-027', 'Response body is not valid JSON.');
 					}
 				} else {
 					// autodetect
@@ -932,7 +935,7 @@ export class HttpPlus implements INodeType {
 					pairedItem: { item: i },
 				});
 			} catch (error) {
-				const safeMessage = sanitizeErrorMessage(error, secretsToRedact);
+				const safeMessage = formatFailure(error, sanitizeErrorMessage(error, secretsToRedact), failureCode);
 				if (this.continueOnFail()) {
 					returnItems.push({
 						json: {

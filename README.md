@@ -4,7 +4,7 @@
   <h1>HTTP+</h1>
 
   [![npm](https://img.shields.io/npm/v/@yrmuq/n8n-nodes-http-plus)](https://www.npmjs.com/package/@yrmuq/n8n-nodes-http-plus)
-  [![CI](https://github.com/yrmuq/n8n-nodes-http-plus/actions/workflows/ci.yml/badge.svg)](https://github.com/yrmuq/n8n-nodes-http-plus/actions/workflows/ci.yml)
+  [![CI](https://github.com/yrmuq/n8n-nodes-http-plus/actions/workflows/check.yml/badge.svg)](https://github.com/yrmuq/n8n-nodes-http-plus/actions/workflows/check.yml)
 </div>
 
 ---
@@ -46,7 +46,7 @@ n8n treats credential values beginning with `={{` as expressions. Re-save a valu
 
 ### Release Scheme
 
-Feature releases use `X.Y.0`. Automated dependency and security releases use `X.Y.Z` with `Z > 0` and run weekly when qualifying changes are available. See the [latest stable release](https://github.com/yrmuq/n8n-nodes-http-plus/releases/latest) or [release history](https://github.com/yrmuq/n8n-nodes-http-plus/releases).
+Manual releases use `major`, `minor`, or fixes-only `patch` bumps after security checks. Automated dependency and security patches run weekly when qualifying changes are available on `main`. See the [latest stable release](https://github.com/yrmuq/n8n-nodes-http-plus/releases/latest) or [release history](https://github.com/yrmuq/n8n-nodes-http-plus/releases).
 
 ### Install from npm
 
