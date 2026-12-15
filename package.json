@@ -37,8 +37,8 @@
     "n8n-workflow": ">=1.0.0"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "n8n-workflow": "^2.49.6",
-    "typescript": "^5.7.2"
+    "@types/node": "^26.6.12",
+    "n8n-workflow": "^3.5.3",
+    "typescript": "^7.0.2"
   }
 }
