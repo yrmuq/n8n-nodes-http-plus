@@ -33,3 +33,6 @@
 | `HTTP-029` | n8n could not retrieve the HTTP+ Secrets credential. |
 | `HTTP-030` | An HTTP request or response stream failed. |
 | `HTTP-031` | An n8n input, expression, or output operation failed. |
+| `HTTP-032` | The HTTP response ended before all expected data arrived. |
+| `HTTP-033` | The buffered HTTP response exceeded the 64 MiB limit. |
+| `HTTP-034` | A redirect requires resending a streamed request body that cannot be replayed. |

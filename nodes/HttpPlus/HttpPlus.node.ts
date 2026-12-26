@@ -891,8 +891,9 @@ export class HttpPlus implements INodeType {
 							mimeType,
 						);
 					} catch (err) {
+						const failure = response.streamFailure?.() ?? err;
 						response.abortStream?.();
-						throw err;
+						throw failure;
 					}
 					returnItems.push({
 						json: fullResponse
