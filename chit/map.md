@@ -9,4 +9,4 @@
 - `test/node-integration.test.ts` — Integration tests against local HTTP and self-signed HTTPS servers plus `n8n-workflow` `NodeHelpers` checks.
 - `.github/project.yml` — Shared CI library profile, inputs, version targets, and build/check commands.
 - `.github/scripts/package.sh`, `build-bundle.sh`, and `check-package.mjs` — Build and verify the npm tarball and portable archive using the host `n8n-workflow`.
-- `.github/workflows/` — calls shared checks, development builds, releases, recovery, security scans and branch sync. The shared npm builder injects the development version and names the archive.
+- `.github/workflows/` — calls shared checks, development builds, releases, recovery, security scans and branch sync. The shared npm builder injects the development version and names the archive. The optional `npm_recovery_run` input in `release.yml` publishes the original npm archive of the latest GitHub release without rebuilding.
