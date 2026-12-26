@@ -517,7 +517,7 @@ describe('HttpPlus node integration', () => {
 						credentials: {},
 					}),
 				),
-			/timed out/i,
+			/HTTP-018.*timed out/i,
 		);
 
 		// 4. Error body hidden by default, redacted when opted in

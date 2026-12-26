@@ -53,6 +53,7 @@ export interface HttpResponseResult {
 	body: Buffer;
 	stream?: Readable;
 	abortStream?: () => void;
+	streamFailure?: () => NodeFailure | undefined;
 	finalUrl: string;
 }
 
@@ -410,6 +411,7 @@ function performSingleRequest(
 		};
 
 		let settled = false;
+		let timeoutError: NodeFailure | undefined;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const clearTimer = () => {
 			if (timer !== undefined) {
@@ -430,7 +432,9 @@ function performSingleRequest(
 
 		if (timeoutMs !== undefined) {
 			timer = setTimeout(() => {
-				req.destroy(new NodeFailure('HTTP-018', `HTTP request timed out after ${timeoutMs}ms.`));
+				timeoutError = new NodeFailure('HTTP-018', `HTTP request timed out after ${timeoutMs}ms.`);
+				finishError(timeoutError);
+				req.destroy(timeoutError);
 			}, timeoutMs);
 		}
 
@@ -440,6 +444,8 @@ function performSingleRequest(
 			const statusCode = res.statusCode ?? 0;
 			const locationHeader = res.headers.location;
 			const rawLocation = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;
+			const interrupted = () =>
+				timeoutError ?? new NodeFailure('HTTP-032', 'HTTP response stream closed unexpectedly.');
 			if (shouldStreamResponse(statusCode, rawLocation)) {
 				if (settled) return;
 				settled = true;
@@ -452,6 +458,7 @@ function performSingleRequest(
 					headers: res.headers as Record<string, string | string[]>,
 					body: Buffer.alloc(0),
 					stream: res,
+					streamFailure: () => (res.aborted ? interrupted() : undefined),
 					abortStream: () => {
 						clearTimer();
 						req.destroy();
@@ -468,7 +475,7 @@ function performSingleRequest(
 				totalBytes += buf.length;
 				if (totalBytes > MAX_BUFFERED_RESPONSE_BYTES) {
 					const err = new NodeFailure(
-						'HTTP-030',
+						'HTTP-033',
 						`HTTP response exceeded maximum buffered size (${MAX_BUFFERED_RESPONSE_BYTES} bytes).`,
 					);
 					finishError(err);
@@ -478,10 +485,10 @@ function performSingleRequest(
 				}
 				chunks.push(buf);
 			});
-			res.on('error', finishError);
+			res.on('error', (err) => finishError(res.aborted ? interrupted() : err));
 			res.on('close', () => {
 				if (!settled && !res.readableEnded) {
-					finishError(new NodeFailure('HTTP-018', 'HTTP response stream closed unexpectedly.'));
+					finishError(interrupted());
 				}
 			});
 			res.on('end', () => {
@@ -588,7 +595,7 @@ export async function executeHttpRequest(input: HttpRequestInput): Promise<HttpR
 			currentContentLength = undefined;
 			currentHeaders = stripBodyHeaders(currentHeaders);
 		} else if (currentBody !== undefined && !Buffer.isBuffer(currentBody)) {
-			throw new NodeFailure('HTTP-030', 'Cannot replay streamed binary body across HTTP redirect.');
+			throw new NodeFailure('HTTP-034', 'Cannot replay streamed binary body across HTTP redirect.');
 		}
 
 		currentUrl = nextUrl;

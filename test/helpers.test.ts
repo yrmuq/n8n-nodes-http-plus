@@ -180,6 +180,16 @@ describe('redaction, error formatting, URL, and timeout helpers', () => {
 				req.pipe(res);
 				return;
 			}
+			if (req.url === '/truncated') {
+				res.writeHead(200, { 'Content-Length': '20', Connection: 'close' });
+				res.end('short');
+				return;
+			}
+			if (req.url === '/redirect-307') {
+				res.writeHead(307, { Location: '/target' });
+				res.end();
+				return;
+			}
 			if (req.url === '/huge') {
 				res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
 				const chunk = Buffer.alloc(1024 * 1024, 0x61);
@@ -249,7 +259,21 @@ describe('redaction, error formatting, URL, and timeout helpers', () => {
 						maxRedirects: 0,
 						ignoreSslIssues: false,
 					}),
-				/maximum buffered size/i,
+				{ code: 'HTTP-033', message: /maximum buffered size/i },
+			);
+			const options = { method: 'GET', headers: {}, followRedirects: true, maxRedirects: 2, ignoreSslIssues: false };
+			const url = `${baseUrl}/truncated`;
+			await assert.rejects(executeHttpRequest({ ...options, url }), { code: 'HTTP-032' });
+			const file = await executeHttpRequest({ ...options, url, streamResponse: true });
+			await assert.rejects(async () => {
+				for await (const chunk of file.stream!) assert.ok(chunk);
+			});
+			assert.equal(file.streamFailure?.()?.code, 'HTTP-032');
+			await assert.rejects(
+				executeHttpRequest({
+					...options, url: `${baseUrl}/redirect-307`, method: 'POST', body: Readable.from(['body']),
+				}),
+				{ code: 'HTTP-034' },
 			);
 		} finally {
 			server.closeAllConnections?.();
