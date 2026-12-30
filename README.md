@@ -9,6 +9,11 @@
 
 ---
 
+> [!NOTE]
+> For existing workflows, check URL placeholders before updating. HTTP+ now encodes each value as one URL component. Turn off `Encode URL Placeholders` only for trusted, already formatted paths. A placeholder supplying the entire URL is unchanged.
+
+---
+
 HTTP+ is a community node for n8n. It sends HTTP and HTTPS requests using Node.js and selects a stored credential value by alias. Workflows can route requests between accounts without passing tokens through item data.
 
 <p align="center">
@@ -30,11 +35,13 @@ HTTP+ is a community node for n8n. It sends HTTP and HTTPS requests using Node.j
 
 | Input | Action |
 | --- | --- |
-| `HTTP+ Secrets` | Store a flat JSON object, such as `{"alerts":"token-1","backups":"token-2"}`. n8n masks saved values and lets you rotate individual aliases. |
+| `HTTP+ Secrets` | Store a flat JSON object with unique names, such as `{"alerts":"token-1","backups":"token-2"}`. n8n masks saved values and lets you rotate individual aliases. |
 | `Secret Mode` | Select `Bearer Token`, `Custom Header`, `Query Parameter`, `Basic Auth`, `Placeholder Only`, or `None`. |
 | `Secret Key` | Supply an alias or an n8n expression such as `={{ $json.bot_alias }}`. |
-| `{{secret}}` and `{{secret:key}}` | Insert a stored value into the request URL, query parameters, headers, or body. |
+| `{{secret}}` and `{{secret:key}}` | Insert a stored value into the URL, query, headers, or body. The short form uses the selected key. Use the named form in `Placeholder Only` mode. |
 | `Options` | Configure timeouts, certificate validation, redirects, response format, headers, and error bodies. Error bodies are disabled by default and redacted when enabled. |
+
+A redirect to another origin cannot replay a body containing a secret placeholder. Status codes below 400 are returned normally. The response buffer limit is 64 MiB. Binary downloads stream directly and their contents are unchanged. Only standalone short values (one to three characters) are masked inside text. Use long, distinct secrets.
 
 n8n treats credential values beginning with `={{` as expressions. Re-save a value if it still contains an unresolved `***` mask.
 
@@ -43,6 +50,8 @@ n8n treats credential values beginning with `={{` as expressions. Re-save a valu
 ---
 
 ## Installation & Usage
+
+Use Node.js 22 or later with an n8n installation that provides `n8n-workflow` 2.50.16 or later. Test development archives in a separate n8n instance. Drafts install under `@yrmuq/n8n-nodes-http-plus-dev` and use separate `HTTP+ dev` and `HTTP+ Secrets dev` entries.
 
 ### Release Scheme
 

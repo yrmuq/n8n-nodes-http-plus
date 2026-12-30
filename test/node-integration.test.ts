@@ -23,6 +23,8 @@ function createMockExecuteContext(opts: {
 	parameters: INodeParameters;
 	credentials: Record<string, Record<string, unknown>>;
 	continueOnFail?: boolean;
+	signal?: AbortSignal;
+	credentialForItem?: (itemIndex: number) => Record<string, unknown>;
 	inputItems?: INodeExecutionData[];
 }): IExecuteFunctions {
 	const fakeNode: INode = {
@@ -68,7 +70,9 @@ function createMockExecuteContext(opts: {
 			}
 			return resolveExpr(raw, itemIndex);
 		},
-		getCredentials: async (type: string) => {
+		getExecutionCancelSignal: () => opts.signal,
+		getCredentials: async (type: string, index = 0) => {
+			if (opts.credentialForItem) return opts.credentialForItem(index);
 			const cred = opts.credentials[type];
 			if (!cred) {
 				throw new Error(`Missing test credential: ${type}`);
@@ -186,6 +190,18 @@ describe('HttpPlus node integration', () => {
 								body,
 							}),
 						);
+						return;
+					}
+
+					if (req.url === '/metadata') {
+						res.writeHead(200, 'Info FakeValue', { 'Content-Type': 'application/FakeValue' });
+						res.end('ok');
+						return;
+					}
+
+					if (req.url === '/replay' || req.url === '/replay-local') {
+						res.writeHead(307, { Location: (req.url === '/replay' ? http2Url : httpUrl) + '/echo' });
+						res.end();
 						return;
 					}
 
@@ -353,6 +369,106 @@ describe('HttpPlus node integration', () => {
 			(output[0][1].json.headers as { 'x-echo-auth': string })['x-echo-auth'],
 			'Bearer [REDACTED]',
 		);
+	});
+
+	it('keeps Basic Auth item-local across a batch and handles credential errors per item', async () => {
+		const node = new HttpPlus();
+		const before = captured.length;
+		const [outputs] = await node.execute.call(createMockExecuteContext({
+			parameters: { url: httpUrl + '/echo', secretMode: 'basic', secretKey: 'key', secretBasicUsername: 'tester' },
+			credentials: {}, inputItems: Array.from({ length: 100 }, () => ({ json: {} })),
+			continueOnFail: true,
+			credentialForItem(index) {
+				if (index === 5) throw Error('private credential error');
+				return { secrets: { key: index === 1 ? 'OtherValue' : 'DummyValue' } };
+			},
+		}));
+		assert.equal(outputs.length, 100);
+		assert.equal(captured.length, before + 99);
+		assert.equal(captured[before + 1].headers.authorization, 'Basic ' + Buffer.from('tester:OtherValue').toString('base64'));
+		assert.match(String(outputs[5].json.error), /HTTP-029/);
+		assert.doesNotMatch(JSON.stringify(outputs), /private credential error/);
+		assert.deepEqual(outputs[5].pairedItem, { item: 5 });
+		for (const [index, item] of outputs.entries()) {
+			if (index !== 5) assert.equal(item.json.echoAuth, 'Basic [REDACTED]');
+		}
+	});
+
+	it('cancels the outstanding request and never starts the next item even with continue on fail', async () => {
+		const controller = new AbortController();
+		const before = captured.length;
+		httpServer.once('request', () => controller.abort());
+		await assert.rejects(new HttpPlus().execute.call(createMockExecuteContext({
+			parameters: { url: httpUrl + '/slow', secretMode: 'none' },
+			credentials: {}, inputItems: [{ json: {} }, { json: {} }], continueOnFail: true, signal: controller.signal,
+		})), /HTTP-035/);
+		assert.equal(captured.length, before + 1);
+	});
+
+	it('redacts metadata in normal and binary responses', async () => {
+		for (const responseFormat of ['text', 'file']) {
+			const [[item]] = await new HttpPlus().execute.call(createMockExecuteContext({
+				parameters: { url: httpUrl + '/metadata', secretMode: 'placeholder', options: { fullResponse: true, responseFormat } },
+				credentials: { httpPlusSecrets: { secrets: { key: 'FakeValue' } } },
+			}));
+			assert.equal(item.json.statusMessage, 'Info [REDACTED]');
+			assert.doesNotMatch(JSON.stringify(item), /FakeValue/);
+			if (responseFormat === 'file') assert.equal(item.binary?.data.mimeType, 'application/octet-stream');
+		}
+	});
+
+	it('transfers buffered and streamed binary payloads with and without a known length', async () => {
+		for (const method of ['GET', 'DELETE', 'HEAD', 'OPTIONS', 'POST', 'PATCH', 'PUT']) {
+			for (const extra of [{}, { id: 'stream' }, { id: 'stream', bytes: 4 }]) {
+				const data = { data: Buffer.from('abcd').toString('base64'), mimeType: 'text/plain', ...extra };
+				await new HttpPlus().execute.call(createMockExecuteContext({
+					parameters: { method, url: httpUrl + '/echo', secretMode: 'none', sendBody: true, contentType: 'binaryData' },
+					credentials: {}, inputItems: [{ json: {}, binary: { data } }],
+				}));
+				assert.equal(captured.at(-1)?.body, 'abcd', method);
+				if (extra.bytes) assert.equal(captured.at(-1)?.headers['content-length'], '4');
+			}
+		}
+	});
+
+	it('encodes URL substitutions and permits explicitly formatted paths', async () => {
+		const key = 'a b#c&d/e';
+		const credentials = { httpPlusSecrets: { secrets: { key, path: 'a/b' } } };
+		await new HttpPlus().execute.call(createMockExecuteContext({
+			parameters: { url: httpUrl + '/echo/{{secret:key}}?item={{secret:key}}&end=yes', secretMode: 'placeholder' },
+			credentials,
+		}));
+		const encoded = encodeURIComponent(key);
+		assert.equal(captured.at(-1)?.url, '/echo/' + encoded + '?item=' + encoded + '&end=yes');
+		await new HttpPlus().execute.call(createMockExecuteContext({
+			parameters: { url: httpUrl + '/echo/{{secret:path}}', secretMode: 'placeholder', options: { encodeUrlPlaceholders: false } },
+			credentials,
+		}));
+		assert.equal(captured.at(-1)?.url, '/echo/a/b');
+	});
+
+	it('refuses cross-origin secret body replays and conflicting JSON keys', async () => {
+		const credentials = { httpPlusSecrets: { secrets: { key: 'FakeValue', other: 'FakeValue' } } };
+		const send = (params: INodeParameters) => new HttpPlus().execute.call(createMockExecuteContext({
+			parameters: { method: 'POST', url: httpUrl + '/replay', secretMode: 'placeholder', sendBody: true, ...params },
+			credentials,
+		}));
+		const before = captured2.length;
+		for (const params of [
+			{ contentType: 'raw', body: 'hello {{secret:key}}' },
+			{ contentType: 'json', jsonBody: '{"nested":["{{secret:key}}"]}' },
+			{ contentType: 'form-urlencoded', formParameters: { parameter: [{ name: 'a', value: '{{secret:key}}' }] } },
+		]) {
+			await assert.rejects(send(params), /HTTP-036/);
+		}
+		await assert.rejects(send({ jsonBody: '{"{{secret:key}}":1,"{{secret:other}}":2}' }), /HTTP-037/);
+		assert.equal(captured2.length, before);
+		await send({ url: httpUrl + '/replay-local', contentType: 'raw', body: '{{secret:key}}' });
+		assert.equal(captured.at(-1)?.body, 'FakeValue');
+		await send({ contentType: 'raw', body: 'plain' });
+		assert.equal(captured2.at(-1)?.body, 'plain');
+		const [[item]] = await send({ url: httpUrl + '/redirect-cross-origin', options: { followRedirects: false, fullResponse: true } });
+		assert.equal(item.json.statusCode, 302);
 	});
 
 	it('supports header, query, basic, placeholder, and none secret modes cleanly with JSON secrets', async () => {
