@@ -32,6 +32,14 @@ describe('parseSecretsMap and resolveSecretValue', () => {
 		assert.deepEqual(mapFromObject, { alerts: 'Token#One', films: 'Token#Two' });
 	});
 
+	it('rejects exact and escaped duplicate aliases before JSON parsing loses them', () => {
+		for (const source of ['{"a":"one","a":"two"}', '{"a":"one","\\u0061":"two"}']) {
+			assert.throws(() => parseSecretsMap(source), { code: 'HTTP-007' });
+		}
+		const values = { 'a"b': 'c":d', b: '\\' };
+		assert.deepEqual(parseSecretsMap(JSON.stringify(values)), values);
+	});
+
 	it('rejects non-JSON, empty, nested, masked (*** / blank sentinel), duplicate, or missing keys without leaking values', () => {
 		for (const bad of [
 			'',
@@ -134,6 +142,62 @@ describe('redaction, error formatting, URL, and timeout helpers', () => {
 		const formSecrets = expandSecretsForRedaction(formMap);
 		const formEncoded = new URLSearchParams({ token: 'a b!*(c)\'' }).toString();
 		assert.equal(redactSecrets(formEncoded, formSecrets), 'token=[REDACTED]');
+	});
+
+	it('masks standalone short codes and preserves every colliding JSON field', () => {
+		assert.equal(redactSecrets('pin=12 on 2012, id=1+2', ['12', '1+2']), 'pin=[REDACTED] on 2012, id=[REDACTED]');
+		assert.deepEqual(redactJsonValue({ alpha: 1, beta: 2, '[REDACTED]': 3 }, ['alpha', 'beta']),
+			{ '[REDACTED] (2)': 1, '[REDACTED] (3)': 2, '[REDACTED]': 3 });
+	});
+
+	it('closes the final stream when the redirect limit is exceeded', { timeout: 5000 }, async () => {
+		const server = http.createServer((req, res) => {
+			res.writeHead(302, { Location: '/again' });
+			if (req.url === '/once') res.end();
+			else res.flushHeaders();
+		});
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+		try {
+			const root = 'http://127.0.0.1:' + (server.address() as { port: number }).port;
+			for (const maxRedirects of [0, 1]) {
+				const closed = new Promise<void>((resolve) => {
+					server.once('connection', socket => socket.once('close', () => resolve()));
+				});
+				await assert.rejects(executeHttpRequest({
+					url: root + (maxRedirects ? '/once' : '/again'), method: 'GET', headers: {},
+					ignoreSslIssues: false, followRedirects: true, maxRedirects, streamResponse: true,
+				}), { code: 'HTTP-019' });
+				await closed;
+			}
+		} finally {
+			server.closeAllConnections();
+			server.close();
+		}
+	});
+
+	it('accepts a literal IPv6 address', async (t) => {
+		const server = http.createServer((_, res) => res.end('ok'));
+		try {
+			await new Promise<void>((resolve, reject) => {
+				server.once('error', reject);
+				server.listen(0, '::1', resolve);
+			});
+		} catch (error) {
+			if (['EAFNOSUPPORT', 'EADDRNOTAVAIL'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+				return t.skip('IPv6 loopback unavailable');
+			}
+			throw error;
+		}
+		try {
+			const response = await executeHttpRequest({
+				url: 'http://[::1]:' + (server.address() as { port: number }).port, method: 'GET',
+				headers: {}, ignoreSslIssues: false, followRedirects: false, maxRedirects: 0,
+			});
+			assert.equal(response.body.toString(), 'ok');
+		} finally {
+			server.closeAllConnections();
+			server.close();
+		}
 	});
 
 	it('sanitizes errors and includes error body only when opted in', () => {

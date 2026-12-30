@@ -42,6 +42,8 @@ export interface HttpRequestInput {
 	followRedirects: boolean;
 	maxRedirects: number;
 	sensitiveHeaders?: readonly string[];
+	sensitiveBody?: boolean;
+	signal?: AbortSignal;
 	streamResponse?: boolean;
 	ignoreResponseCode?: boolean;
 }
@@ -121,6 +123,17 @@ export function parseSecretsMap(rawValue: unknown): Record<string, string> {
 		result[key] = rawVal;
 	}
 
+	// In valid flat JSON each key has a colon. JSON.parse silently drops earlier duplicates.
+	if (typeof rawValue === 'string') {
+		let keys = 0;
+		for (const match of rawValue.matchAll(/"(?:\\.|[^"\\])*"(\s*:)?/g)) {
+			if (match[1]) keys++;
+		}
+		if (keys !== entries.length) {
+			throw new NodeFailure('HTTP-007', 'Duplicate secret alias in HTTP+ Secrets.');
+		}
+	}
+
 	return result;
 }
 
@@ -156,18 +169,17 @@ export function substituteSecretPlaceholders(
 	text: string,
 	secretsMap: Record<string, string>,
 	selectedSecret?: string,
+	transform?: (secret: string) => string,
 ): string {
 	if (!text.includes('{{secret')) {
 		return text;
 	}
 	return text.replace(PLACEHOLDER_RE, (_full, namedKey: string | undefined) => {
-		if (namedKey) {
-			return resolveSecretValue(secretsMap, namedKey);
-		}
-		if (selectedSecret === undefined) {
+		const value = namedKey ? resolveSecretValue(secretsMap, namedKey) : selectedSecret;
+		if (value === undefined) {
 			throw new NodeFailure('HTTP-012', 'Placeholder "{{secret}}" requires a valid Secret Key.');
 		}
-		return selectedSecret;
+		return transform ? transform(value) : value;
 	});
 }
 
@@ -222,8 +234,10 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
 		if (!secret) continue;
 		if (secret.length >= 4) {
 			result = result.split(secret).join('[REDACTED]');
-		} else if (result.trim() === secret) {
-			result = '[REDACTED]';
+		} else if (result.includes(secret)) {
+			// A short code can also be a digit in a date or a syllable inside a word.
+			const escaped = secret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+			result = result.replace(new RegExp('(?<![\\p{L}\\p{N}])' + escaped + '(?![\\p{L}\\p{N}])', 'gu'), '[REDACTED]');
 		}
 	}
 
@@ -242,8 +256,18 @@ export function redactJsonValue(value: unknown, secrets: readonly string[]): unk
 	}
 	if (value && typeof value === 'object') {
 		const out: Record<string, unknown> = {};
+		const nextIndex = new Map<string, number>();
 		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-			setOwnProperty(out, redactSecrets(k, secrets), redactJsonValue(v, secrets));
+			const base = redactSecrets(k, secrets);
+			let name = base;
+			if (name !== k) {
+				let index = nextIndex.get(base) ?? 2;
+				while (Object.hasOwn(out, name) || Object.hasOwn(value, name)) {
+					name = base + ' (' + index++ + ')';
+				}
+				nextIndex.set(base, index);
+			}
+			setOwnProperty(out, name, redactJsonValue(v, secrets));
 		}
 		return out;
 	}
@@ -310,7 +334,7 @@ function truncateOutput(text: string, maxChars = DEFAULT_ERROR_BODY_MAX_CHARS): 
 }
 
 /**
- * Builds a sanitized error message for non-2xx HTTP responses, optionally
+ * Builds a sanitized error message for HTTP errors, optionally
  * appending a redacted response body preview.
  */
 export function buildHttpStatusErrorMessage(
@@ -320,7 +344,7 @@ export function buildHttpStatusErrorMessage(
 	includeErrorBody: boolean,
 	secrets: readonly string[],
 ): string {
-	const suffix = statusMessage ? ` ${statusMessage}` : '';
+	const suffix = statusMessage ? ' ' + redactSecrets(statusMessage, secrets) : '';
 	const base = `HTTP request failed with status ${statusCode}${suffix}.`;
 	if (!includeErrorBody || !responseBodyText.trim()) {
 		return base;
@@ -370,7 +394,7 @@ function stripBodyHeaders(headers: Record<string, string>): Record<string, strin
 	const out: Record<string, string> = {};
 	for (const [k, v] of Object.entries(headers)) {
 		const lower = k.toLowerCase();
-		if (lower === 'content-length' || lower === 'content-type') {
+		if (lower === 'content-length' || lower === 'content-type' || lower === 'transfer-encoding') {
 			continue;
 		}
 		out[k] = v;
@@ -387,23 +411,28 @@ function performSingleRequest(
 	timeoutMs: number | undefined,
 	ignoreSslIssues: boolean,
 	shouldStreamResponse: (statusCode: number, locationHeader: string | undefined) => boolean,
+	signal?: AbortSignal,
 ): Promise<HttpResponseResult> {
 	return new Promise<HttpResponseResult>((resolve, reject) => {
 		const isHttps = targetUrl.protocol === 'https:';
 		const reqHeaders = { ...headers };
-		if (Buffer.isBuffer(body) && !hasHeaderCaseInsensitive(reqHeaders, 'content-length')) {
-			reqHeaders['Content-Length'] = String(body.length);
-		} else if (
-			body !== undefined &&
-			contentLength !== undefined &&
-			!hasHeaderCaseInsensitive(reqHeaders, 'content-length')
+		if (
+			body &&
+			!hasHeaderCaseInsensitive(reqHeaders, 'content-length') &&
+			!hasHeaderCaseInsensitive(reqHeaders, 'transfer-encoding')
 		) {
-			reqHeaders['Content-Length'] = String(contentLength);
+			const length = Buffer.isBuffer(body) ? body.length : contentLength;
+			if (length !== undefined) {
+				reqHeaders['Content-Length'] = String(length);
+			} else {
+				reqHeaders['Transfer-Encoding'] = 'chunked';
+			}
 		}
 
 		const requestOptions: https.RequestOptions = {
 			method,
-			hostname: targetUrl.hostname,
+			hostname: targetUrl.hostname.replace(/^\[|\]$/g, ''),
+			signal,
 			port: targetUrl.port || (isHttps ? 443 : 80),
 			path: `${targetUrl.pathname}${targetUrl.search}`,
 			headers: reqHeaders,
@@ -536,6 +565,7 @@ export async function executeHttpRequest(input: HttpRequestInput): Promise<HttpR
 	const maxHops = input.followRedirects ? Math.max(0, input.maxRedirects) : 0;
 
 	for (let hop = 0; hop <= maxHops; hop++) {
+		input.signal?.throwIfAborted();
 		const remainingMs =
 			deadline !== undefined ? Math.max(1, deadline - Date.now()) : undefined;
 		if (deadline !== undefined && Date.now() >= deadline) {
@@ -564,6 +594,7 @@ export async function executeHttpRequest(input: HttpRequestInput): Promise<HttpR
 						!isRedirectHop(statusCode, rawLocation) &&
 						(statusCode < 400 || input.ignoreResponseCode),
 				),
+			input.signal,
 		);
 
 		const locationHeader = response.headers.location;
@@ -577,11 +608,13 @@ export async function executeHttpRequest(input: HttpRequestInput): Promise<HttpR
 		}
 
 		if (hop === maxHops) {
+			response.abortStream?.();
 			throw new NodeFailure('HTTP-019', `Exceeded maximum redirects (${maxHops}).`);
 		}
 
 		const nextUrl = validateHttpUrl(new URL(rawLocation, currentUrl).toString());
-		if (nextUrl.origin !== currentUrl.origin) {
+		const crossOrigin = nextUrl.origin !== currentUrl.origin;
+		if (crossOrigin) {
 			currentHeaders = stripCrossOriginSensitiveHeaders(currentHeaders, input.sensitiveHeaders);
 		}
 
@@ -594,6 +627,8 @@ export async function executeHttpRequest(input: HttpRequestInput): Promise<HttpR
 			currentBody = undefined;
 			currentContentLength = undefined;
 			currentHeaders = stripBodyHeaders(currentHeaders);
+		} else if (currentBody !== undefined && crossOrigin && input.sensitiveBody) {
+			throw new NodeFailure('HTTP-036', 'Cannot send a request body containing secrets to another origin.');
 		} else if (currentBody !== undefined && !Buffer.isBuffer(currentBody)) {
 			throw new NodeFailure('HTTP-034', 'Cannot replay streamed binary body across HTTP redirect.');
 		}

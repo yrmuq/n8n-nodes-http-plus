@@ -1,3 +1,4 @@
+import { credentialName, displayName, nodeName } from '../identity';
 import { NodeFailure, formatFailure } from './errors';
 import type { Readable } from 'node:stream';
 import type {
@@ -68,22 +69,20 @@ function getFixedCollectionPairs(
 	return Array.isArray(raw?.parameter) ? raw.parameter : [];
 }
 
-function substituteJsonDeep(
-	value: unknown,
-	secretsMap: Record<string, string>,
-	selectedSecret: string | undefined,
-): unknown {
-	if (typeof value === 'string') {
-		return substituteSecretPlaceholders(value, secretsMap, selectedSecret);
+function setBodyField(target: Record<string, unknown>, key: string, value: unknown): void {
+	if (Object.hasOwn(target, key)) {
+		throw new NodeFailure('HTTP-037', 'Multiple request fields resolve to the same JSON key.');
 	}
-	if (Array.isArray(value)) {
-		return value.map((item) => substituteJsonDeep(item, secretsMap, selectedSecret));
-	}
+	setOwnProperty(target, key, value);
+}
+
+function substituteJsonDeep(value: unknown, substitute: (text: string) => string): unknown {
+	if (typeof value === 'string') return substitute(value);
+	if (Array.isArray(value)) return value.map((item) => substituteJsonDeep(item, substitute));
 	if (value && typeof value === 'object') {
 		const out: Record<string, unknown> = {};
 		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-			const cleanKey = substituteSecretPlaceholders(k, secretsMap, selectedSecret);
-			setOwnProperty(out, cleanKey, substituteJsonDeep(v, secretsMap, selectedSecret));
+			setBodyField(out, substitute(k), substituteJsonDeep(v, substitute));
 		}
 		return out;
 	}
@@ -97,8 +96,8 @@ function substituteJsonDeep(
  */
 export class HttpPlus implements INodeType {
 	description: INodeTypeDescription = {
-		displayName: 'HTTP+',
-		name: 'httpPlus',
+		displayName,
+		name: nodeName,
 		icon: 'file:httpPlus.svg',
 		group: ['output'],
 		version: 1,
@@ -106,13 +105,13 @@ export class HttpPlus implements INodeType {
 		description:
 			'Execute HTTP/HTTPS requests with dynamic key-mapped encrypted secrets and automatic secret redaction',
 		defaults: {
-			name: 'HTTP+',
+			name: displayName,
 		},
 		inputs: [NodeConnectionTypes.Main],
 		outputs: [NodeConnectionTypes.Main],
 		credentials: [
 			{
-				name: 'httpPlusSecrets',
+				name: credentialName,
 				required: true,
 				displayName: 'Secrets',
 				displayOptions: {
@@ -511,19 +510,26 @@ export class HttpPlus implements INodeType {
 				default: {},
 				options: [
 					{
+						displayName: 'Encode URL Placeholders',
+						name: 'encodeUrlPlaceholders',
+						type: 'boolean',
+						default: true,
+						description: 'Whether to encode each inserted secret as one URL component. Disable only for trusted, already formatted paths.',
+					},
+					{
 						displayName: 'Follow Redirects',
 						name: 'followRedirects',
 						type: 'boolean',
 						default: true,
 						description:
-							'Whether to follow 3xx redirects (strips Authorization and Cookie headers on cross-origin hops)',
+							'Whether to follow redirects. When the origin changes, sensitive headers are removed and bodies containing secret placeholders cannot be replayed.',
 					},
 					{
 						displayName: 'Ignore Response Code',
 						name: 'ignoreResponseCode',
 						type: 'boolean',
 						default: false,
-						description: 'Whether to return non-2xx responses instead of throwing an error',
+						description: 'Whether to return responses with status 400 or higher instead of throwing an error',
 					},
 					{
 						displayName: 'Ignore SSL Issues',
@@ -539,7 +545,7 @@ export class HttpPlus implements INodeType {
 						type: 'boolean',
 						default: false,
 						description:
-							'Whether to append the redacted response body to error messages on non-2xx responses',
+							'Whether to append the redacted response body to error messages on responses with status 400 or higher',
 					},
 					{
 						displayName: 'Include Response Headers & Status',
@@ -606,29 +612,29 @@ export class HttpPlus implements INodeType {
 			throw new NodeOperationError(this.getNode(), '[HTTP-028] Invalid Secret Mode.');
 		}
 
-		let secretsMap: Record<string, string> = {};
-		let secretsToRedact: string[] = [];
-
-		if (secretMode !== 'none') {
-			try {
-				const creds = (await this.getCredentials('httpPlusSecrets')) as Record<string, unknown>;
-				secretsMap = parseSecretsMap(creds.secrets);
-				secretsToRedact = expandSecretsForRedaction(secretsMap);
-			} catch (error) {
-				throw new NodeOperationError(
-					this.getNode(),
-					formatFailure(error, sanitizeErrorMessage(error, []), 'HTTP-029'),
-				);
-			}
-		}
-
+		const signal = this.getExecutionCancelSignal?.();
 		const returnItems: INodeExecutionData[] = [];
 
 		for (let i = 0; i < items.length; i++) {
 			let failureCode = 'HTTP-031';
+			let secretsToRedact: string[] = [];
+			let bodyPayload: Buffer | Readable | undefined;
 			try {
+				signal?.throwIfAborted();
+				let secretsMap: Record<string, string> = {};
+				if (secretMode !== 'none') {
+					failureCode = 'HTTP-029';
+					const creds = await this.getCredentials(credentialName, i);
+					secretsMap = parseSecretsMap(creds.secrets);
+					secretsToRedact = expandSecretsForRedaction(secretsMap);
+					failureCode = 'HTTP-031';
+				}
+
 				const method = String(this.getNodeParameter('method', i, 'GET')).toUpperCase();
-				const rawUrl = this.getNodeParameter('url', i, '') as string;
+				const rawUrl = this.getNodeParameter('url', i, '');
+				if (typeof rawUrl !== 'string') {
+					throw new NodeFailure('HTTP-016', 'URL is not a valid HTTP/HTTPS URL.');
+				}
 
 				let selectedSecret: string | undefined;
 				if (
@@ -641,10 +647,11 @@ export class HttpPlus implements INodeType {
 					selectedSecret = resolveSecretValue(secretsMap, rawSecretKey);
 				}
 
-				const resolvedUrlStr =
-					secretMode === 'none'
-						? rawUrl
-						: substituteSecretPlaceholders(rawUrl, secretsMap, selectedSecret);
+				const encode = this.getNodeParameter('options.encodeUrlPlaceholders', i, true);
+				const wholeUrl = /^\{\{secret(?::[^}\r\n]+)?\}\}$/.test(rawUrl.trim());
+				const resolvedUrlStr = secretMode === 'none' ? rawUrl : substituteSecretPlaceholders(
+					rawUrl, secretsMap, selectedSecret, encode && !wholeUrl ? encodeURIComponent : undefined,
+				);
 				const parsedUrl = validateHttpUrl(resolvedUrlStr);
 
 				if (this.getNodeParameter('sendQuery', i, false)) {
@@ -707,16 +714,20 @@ export class HttpPlus implements INodeType {
 					const combined =
 						username.length > 0 ? `${username}:${selectedSecret}` : selectedSecret;
 					const encoded = Buffer.from(combined, 'utf8').toString('base64');
-					secretsToRedact = expandSecretsForRedaction(secretsMap, [
-						...secretsToRedact,
-						encoded,
-						combined,
-					]);
+					secretsToRedact = expandSecretsForRedaction(secretsMap, [combined, encoded]);
 					setHeaderCaseInsensitive(headers, 'Authorization', `Basic ${encoded}`);
 				}
 
 				// Build request body
-				let bodyPayload: Buffer | Readable | undefined;
+				let contentLength: number | undefined;
+				let sensitiveBody = false;
+				const substituteBody = (text: string): string => {
+					if (secretMode === 'none') return text;
+					return substituteSecretPlaceholders(text, secretsMap, selectedSecret, (value) => {
+						sensitiveBody = true;
+						return value;
+					});
+				};
 				if (this.getNodeParameter('sendBody', i, false)) {
 					const contentType = this.getNodeParameter('contentType', i, 'json') as string;
 					if (contentType === 'json') {
@@ -727,18 +738,9 @@ export class HttpPlus implements INodeType {
 							for (const pair of getFixedCollectionPairs(this, 'bodyParameters', i)) {
 								const rawName = typeof pair.name === 'string' ? pair.name.trim() : '';
 								if (!rawName) continue;
-								const name =
-									secretMode === 'none'
-										? rawName
-										: substituteSecretPlaceholders(rawName, secretsMap, selectedSecret);
+								const name = substituteBody(rawName);
 								const rawVal = pair.value !== undefined && pair.value !== null ? String(pair.value) : '';
-								setOwnProperty(
-									obj,
-									name,
-									secretMode === 'none'
-										? rawVal
-										: substituteSecretPlaceholders(rawVal, secretsMap, selectedSecret),
-								);
+								setBodyField(obj, name, substituteBody(rawVal));
 							}
 							payload = obj;
 						} else {
@@ -756,7 +758,7 @@ export class HttpPlus implements INodeType {
 							payload =
 								secretMode === 'none'
 									? parsed
-									: substituteJsonDeep(parsed, secretsMap, selectedSecret);
+									: substituteJsonDeep(parsed, substituteBody);
 						}
 						bodyPayload = Buffer.from(JSON.stringify(payload), 'utf8');
 						if (!hasHeaderCaseInsensitive(headers, 'content-type')) {
@@ -767,15 +769,9 @@ export class HttpPlus implements INodeType {
 						for (const pair of getFixedCollectionPairs(this, 'formParameters', i)) {
 							const rawName = typeof pair.name === 'string' ? pair.name.trim() : '';
 							if (!rawName) continue;
-							const name =
-								secretMode === 'none'
-									? rawName
-									: substituteSecretPlaceholders(rawName, secretsMap, selectedSecret);
+							const name = substituteBody(rawName);
 							const rawVal = pair.value !== undefined && pair.value !== null ? String(pair.value) : '';
-							const val =
-								secretMode === 'none'
-									? rawVal
-									: substituteSecretPlaceholders(rawVal, secretsMap, selectedSecret);
+							const val = substituteBody(rawVal);
 							formParams.append(name, val);
 						}
 						bodyPayload = Buffer.from(formParams.toString(), 'utf8');
@@ -784,10 +780,7 @@ export class HttpPlus implements INodeType {
 						}
 					} else if (contentType === 'raw') {
 						const rawText = String(this.getNodeParameter('body', i, ''));
-						const resolvedText =
-							secretMode === 'none'
-								? rawText
-								: substituteSecretPlaceholders(rawText, secretsMap, selectedSecret);
+						const resolvedText = substituteBody(rawText);
 						bodyPayload = Buffer.from(resolvedText, 'utf8');
 						const rawContentType = (
 							this.getNodeParameter('rawContentType', i, 'text/plain') as string
@@ -803,6 +796,9 @@ export class HttpPlus implements INodeType {
 							throw new NodeFailure('HTTP-024', 'Input Binary Field must not be empty.');
 						}
 						const metadata = this.helpers.assertBinaryData(i, fieldName);
+						if (metadata.bytes !== undefined && Number.isSafeInteger(metadata.bytes) && metadata.bytes >= 0) {
+							contentLength = metadata.bytes;
+						}
 						bodyPayload = metadata.id
 							? await this.helpers.getBinaryStream(metadata.id)
 							: await this.helpers.getBinaryDataBuffer(i, fieldName);
@@ -840,12 +836,19 @@ export class HttpPlus implements INodeType {
 					this.getNodeParameter('options.ignoreResponseCode', i, false),
 				);
 
+				const outputField = responseFormat === 'file'
+					? (this.getNodeParameter('options.outputPropertyName', i, 'data') as string).trim() || 'data'
+					: 'data';
+
 				failureCode = 'HTTP-030';
 				const response = await executeHttpRequest({
 					method,
 					url: parsedUrl.toString(),
 					headers,
 					body: bodyPayload,
+					contentLength,
+					sensitiveBody,
+					signal,
 					timeoutMs,
 					ignoreSslIssues,
 					followRedirects,
@@ -876,13 +879,13 @@ export class HttpPlus implements INodeType {
 				) as IDataObject;
 
 				if (responseFormat === 'file') {
-					const outputField = (
-						this.getNodeParameter('options.outputPropertyName', i, 'data') as string
-					).trim() || 'data';
 					const contentTypeHeader = response.headers['content-type'];
-					const mimeType = Array.isArray(contentTypeHeader)
+					const rawMimeType = Array.isArray(contentTypeHeader)
 						? contentTypeHeader[0]
 						: contentTypeHeader;
+					const mimeType = rawMimeType && redactSecrets(rawMimeType, secretsToRedact) !== rawMimeType
+						? 'application/octet-stream'
+						: rawMimeType;
 					let prepared;
 					try {
 						prepared = await this.helpers.prepareBinaryData(
@@ -899,7 +902,7 @@ export class HttpPlus implements INodeType {
 						json: fullResponse
 							? {
 									statusCode: response.statusCode,
-									statusMessage: response.statusMessage,
+									statusMessage: redactSecrets(response.statusMessage, secretsToRedact),
 									headers: redactedHeaders,
 								}
 							: {},
@@ -940,7 +943,7 @@ export class HttpPlus implements INodeType {
 				if (fullResponse) {
 					jsonOut = {
 						statusCode: response.statusCode,
-						statusMessage: response.statusMessage,
+						statusMessage: redactSecrets(response.statusMessage, secretsToRedact),
 						headers: redactedHeaders,
 						data: parsedData as IDataObject,
 					};
@@ -959,7 +962,14 @@ export class HttpPlus implements INodeType {
 					pairedItem: { item: i },
 				});
 			} catch (error) {
-				const safeMessage = formatFailure(error, sanitizeErrorMessage(error, secretsToRedact), failureCode);
+				if (bodyPayload && !Buffer.isBuffer(bodyPayload)) bodyPayload.destroy();
+				if (signal?.aborted) {
+					throw new NodeOperationError(this.getNode(), '[HTTP-035] Execution cancelled.', { itemIndex: i });
+				}
+				const message = failureCode === 'HTTP-029' && !(error instanceof NodeFailure)
+					? 'Could not load HTTP+ Secrets.'
+					: sanitizeErrorMessage(error, secretsToRedact);
+				const safeMessage = formatFailure(error, message, failureCode);
 				if (this.continueOnFail()) {
 					returnItems.push({
 						json: {

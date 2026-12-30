@@ -1,3 +1,4 @@
+import { credentialLabel, credentialName } from '../nodes/identity';
 import type { ICredentialType, INodeProperties } from 'n8n-workflow';
 
 /**
@@ -5,13 +6,13 @@ import type { ICredentialType, INodeProperties } from 'n8n-workflow';
  * redacted individually by n8n (`redactJsonLeaves: true`).
  */
 export class HttpPlusSecrets implements ICredentialType {
-	name = 'httpPlusSecrets';
+	name = credentialName;
 
-	displayName = 'HTTP+ Secrets';
+	displayName = credentialLabel;
 
 	icon = 'file:httpPlusSecrets.svg' as const;
 
-	documentationUrl = 'httprequest';
+	documentationUrl = 'https://github.com/yrmuq/n8n-nodes-http-plus#readme';
 
 	properties: INodeProperties[] = [
 		{
@@ -25,7 +26,7 @@ export class HttpPlusSecrets implements ICredentialType {
 			required: true,
 			placeholder: '{\n  "alerts": "token-1",\n  "films": "token-2"\n}',
 			description:
-				'JSON object mapping aliases to tokens ({"alias": "token"}). Alias keys remain visible while saved token values are masked as ***.',
+				'JSON object mapping aliases to tokens ({"alias": "token"}). Alias keys remain visible while saved token values are masked as ***. Use at least four characters for reliable masking inside text.',
 		},
 	];
 }

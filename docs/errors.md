@@ -36,3 +36,6 @@
 | `HTTP-032` | The HTTP response ended before all expected data arrived. |
 | `HTTP-033` | The buffered HTTP response exceeded the 64 MiB limit. |
 | `HTTP-034` | A redirect requires resending a streamed request body that cannot be replayed. |
+| `HTTP-035` | n8n cancelled the execution. |
+| `HTTP-036` | A redirect to a different origin would resend a body containing a secret. |
+| `HTTP-037` | Two request body fields resolve to the same JSON key. |
